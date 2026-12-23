@@ -5,6 +5,7 @@
 
 #include "PluginEditor.h"
 #include "PluginTestHelpers.h"
+#include "ui/EchoVisualizer.h"
 
 using namespace oe;
 namespace id = oe::params::id;
@@ -21,6 +22,16 @@ namespace
         file.deleteFile();
         juce::FileOutputStream out (file);
         juce::PNGImageFormat().writeImageToStream (image, out);
+    }
+
+    oe::ui::EchoVisualizer* findVisualiser (juce::Component& c)
+    {
+        if (auto* v = dynamic_cast<oe::ui::EchoVisualizer*> (&c))
+            return v;
+        for (auto* child : c.getChildren())
+            if (auto* v = findVisualiser (*child))
+                return v;
+        return nullptr;
     }
 } // namespace
 
@@ -132,14 +143,75 @@ TEST_CASE ("Editor snapshots for visual review", "[ui][snapshot]")
             p.processBlock (b, midi);
         }
         ed.updateVisibility (false);
+        // The editor is not on screen here, so step the visualiser's animation by hand.
+        auto* visualiser = findVisualiser (ed);
+        REQUIRE (visualiser != nullptr);
         for (int i = 0; i < 5; ++i)
-        {
-            juce::Thread::sleep (17);
-            juce::Timer::callPendingTimersSynchronously(); // let the visualiser pick up frames
-        }
+            visualiser->advance (17.0f);
         snapshot (ed, s.name);
     }
     ed.setSize (840, 336);
     snapshot (ed, "scale75");
     SUCCEED();
+}
+
+TEST_CASE ("Visualiser repaints only what changed, and every pixel that changed", "[ui]")
+{
+    juce::ScopedJuceInitialiser_GUI juceInit;
+    OrbitEchoProcessor p;
+    test::prepare (p, 48000.0, 512);
+    test::setParam (p, id::delayL, 500.0f);
+    test::setParam (p, id::syncL, 0.0f);
+    test::setParam (p, id::feedback, 70.0f);
+    test::setParam (p, id::diffAmount, 40.0f);
+    std::unique_ptr<juce::AudioProcessorEditor> ed (p.createEditorAndMakeActive());
+    auto* visualiser = findVisualiser (*ed);
+    REQUIRE (visualiser != nullptr);
+
+    juce::AudioBuffer<float> audio (2, 512);
+    juce::MidiBuffer midi;
+    for (int i = 0; i < 20; ++i)
+    {
+        audio.clear();
+        p.processBlock (audio, midi);
+    }
+    for (int i = 0; i < 200; ++i) // let the window ease to its final value
+        visualiser->advance (16.0f);
+
+    for (const auto scale : { 1.0f, 2.0f })
+    {
+        auto shoot = [&] { return visualiser->createComponentSnapshot (visualiser->getLocalBounds(), true, scale); };
+        auto previous = shoot();
+        int outside = 0, fullRepaints = 0;
+        for (int tick = 0; tick < 100; ++tick) // more than one sweep, including the wrap-around
+        {
+            const auto dirty = visualiser->advance (16.0f);
+            if (dirty.getBounds() == visualiser->getLocalBounds())
+                ++fullRepaints;
+            const auto current = shoot();
+            const juce::Image::BitmapData before (previous, juce::Image::BitmapData::readOnly);
+            const juce::Image::BitmapData after (current, juce::Image::BitmapData::readOnly);
+            for (int y = 0; y < current.getHeight(); ++y)
+                for (int x = 0; x < current.getWidth(); ++x)
+                    if (before.getPixelColour (x, y) != after.getPixelColour (x, y)
+                        && ! dirty.containsPoint (static_cast<int> (static_cast<float> (x) / scale),
+                                                  static_cast<int> (static_cast<float> (y) / scale)))
+                        ++outside;
+            previous = current;
+        }
+        REQUIRE (outside == 0);
+        REQUIRE (fullRepaints == 0);
+    }
+
+    // It claims to be opaque, so it has to cover every pixel, corners included.
+    REQUIRE (visualiser->isOpaque());
+    juce::Image canvas (juce::Image::ARGB, visualiser->getWidth(), visualiser->getHeight(), true);
+    juce::Graphics g (canvas);
+    g.fillAll (juce::Colours::magenta);
+    visualiser->paint (g);
+    int uncovered = 0;
+    for (int y = 0; y < canvas.getHeight(); ++y)
+        for (int x = 0; x < canvas.getWidth(); ++x)
+            uncovered += canvas.getPixelAt (x, y) == juce::Colours::magenta ? 1 : 0;
+    REQUIRE (uncovered == 0);
 }

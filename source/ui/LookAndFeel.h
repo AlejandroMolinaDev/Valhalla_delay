@@ -40,6 +40,13 @@ namespace colours
                                                          juce::Colour (0xffc8302f), juce::Colour (0xff8e1a1c) };
 } // namespace colours
 
+/** Background of the 1120 x 448 panel, for a component whose top edge is at
+    `top` in panel coordinates (opaque children repaint their own part of it). */
+inline juce::ColourGradient panelBackground (float top = 0.0f)
+{
+    return { colours::background, 0.0f, -top, colours::backgroundDeep, 0.0f, 448.0f - top, false };
+}
+
 /** One instance per editor (no static JUCE objects: safe plugin unloading). */
 class OrbitLookAndFeel final : public juce::LookAndFeel_V4
 {

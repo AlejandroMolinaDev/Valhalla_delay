@@ -38,14 +38,15 @@ PresetBar::~PresetBar() = default;
 
 void PresetBar::timerCallback()
 {
-    auto text = presets.getCurrentName();
-    if (presets.isModified())
-        text << " *";
-    if (text != shownName)
-    {
-        shownName = text;
-        repaint();
-    }
+    // Polled: only build the displayed string (and repaint) when something changed.
+    const auto name = presets.getCurrentName();
+    const auto modified = presets.isModified();
+    if (name == currentName && modified == currentModified)
+        return;
+    currentName = name;
+    currentModified = modified;
+    shownName = modified ? name + " *" : name;
+    repaint();
 }
 
 juce::Rectangle<int> PresetBar::nameArea() const

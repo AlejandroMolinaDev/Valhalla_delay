@@ -28,7 +28,8 @@ private:
     juce::Rectangle<int> nameArea() const;
 
     PresetManager& presets;
-    juce::String shownName;
+    juce::String currentName, shownName;
+    bool currentModified = false;
     juce::ArrowButton prev { "previous", 0.5, juce::Colour (0xfff6a03a) };
     juce::ArrowButton next { "next", 0.0, juce::Colour (0xfff6a03a) };
     std::unique_ptr<juce::AlertWindow> saveWindow;

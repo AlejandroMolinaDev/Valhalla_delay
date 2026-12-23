@@ -1,7 +1,5 @@
 #pragma once
 
-#include <functional>
-
 #include <juce_audio_processors/juce_audio_processors.h>
 
 namespace oe::ui

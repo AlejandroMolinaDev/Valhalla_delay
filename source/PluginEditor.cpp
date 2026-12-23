@@ -300,27 +300,37 @@ public:
         auto* lf = dynamic_cast<ui::OrbitLookAndFeel*> (&getLookAndFeel());
         auto font = [lf] (float h, Weight w) { return lf != nullptr ? lf->font (h, w) : juce::Font (juce::FontOptions (h)); };
 
-        g.setGradientFill (juce::ColourGradient (colours::background, 560.0f, 0.0f, colours::backgroundDeep, 560.0f, 448.0f, false));
+        g.setGradientFill (ui::panelBackground());
         g.fillAll();
 
+        // Most repaints are small (a control being moved): skip the text outside them.
+
         // Title: two-tone product name.
-        const auto titleFont = font (60.0f, Weight::bold);
-        const juce::String first ("Orbit"), second ("Echo");
-        const auto firstWidth = juce::GlyphArrangement::getStringWidth (titleFont, first);
-        g.setFont (titleFont);
-        g.setColour (colours::accent);
-        g.drawText (first, juce::Rectangle<float> (24.0f, 4.0f, firstWidth + 4.0f, 84.0f), juce::Justification::centredLeft);
-        g.setColour (colours::accentRed);
-        g.drawText (second, juce::Rectangle<float> (24.0f + firstWidth, 4.0f, 200.0f, 84.0f), juce::Justification::centredLeft);
+        if (g.clipRegionIntersects ({ 24, 4, 340, 84 }))
+        {
+            const auto titleFont = font (60.0f, Weight::bold);
+            const juce::String first ("Orbit"), second ("Echo");
+            const auto firstWidth = juce::GlyphArrangement::getStringWidth (titleFont, first);
+            g.setFont (titleFont);
+            g.setColour (colours::accent);
+            g.drawText (first, juce::Rectangle<float> (24.0f, 4.0f, firstWidth + 4.0f, 84.0f), juce::Justification::centredLeft);
+            g.setColour (colours::accentRed);
+            g.drawText (second, juce::Rectangle<float> (24.0f + firstWidth, 4.0f, 200.0f, 84.0f), juce::Justification::centredLeft);
+        }
 
         // Version line, top right.
-        g.setFont (font (17.0f, Weight::semiBold));
-        g.setColour (colours::accent);
-        g.drawText ("Version " JucePlugin_VersionString, 860, 14, 240, 26, juce::Justification::centredRight);
+        if (g.clipRegionIntersects ({ 860, 14, 240, 26 }))
+        {
+            g.setFont (font (17.0f, Weight::semiBold));
+            g.setColour (colours::accent);
+            g.drawText ("Version " JucePlugin_VersionString, 860, 14, 240, 26, juce::Justification::centredRight);
+        }
 
         // Section frames.
         for (int i = 0; i < numSections; ++i)
         {
+            if (! g.clipRegionIntersects (sectionBounds (i)))
+                continue;
             const auto r = sectionBounds (i).toFloat();
             g.setColour (sectionColour (i));
             g.drawRoundedRectangle (r.reduced (1.5f), 14.0f, 3.0f);
@@ -333,10 +343,10 @@ public:
     /** Re-reads Mode / Style / sync / Mix Lock and updates what is shown. */
     void refresh (bool animate)
     {
-        const auto newMode = static_cast<dsp::Mode> (juce::roundToInt (state.getRawParameterValue (id::mode)->load()));
-        const auto newStyle = static_cast<dsp::Style> (juce::roundToInt (state.getRawParameterValue (id::style)->load()));
-        const auto syncOnL = juce::roundToInt (state.getRawParameterValue (id::syncL)->load()) != dsp::kSyncFree;
-        const auto syncOnR = juce::roundToInt (state.getRawParameterValue (id::syncR)->load()) != dsp::kSyncFree;
+        const auto newMode = static_cast<dsp::Mode> (juce::roundToInt (modeValue.load()));
+        const auto newStyle = static_cast<dsp::Style> (juce::roundToInt (styleValue.load()));
+        const auto syncOnL = juce::roundToInt (syncLValue.load()) != dsp::kSyncFree;
+        const auto syncOnR = juce::roundToInt (syncRValue.load()) != dsp::kSyncFree;
         const auto changed = newMode != mode || newStyle != style || syncOnL != lastSyncL || syncOnR != lastSyncR || ! initialised;
         lock.setToggleState (processor.mixLock.load(), juce::dontSendNotification);
         if (! changed)
@@ -419,6 +429,12 @@ private:
     OrbitEchoProcessor& processor;
     juce::AudioProcessorValueTreeState& state;
 
+    // Polled 15 times a second: looked up once.
+    std::atomic<float>& modeValue { *state.getRawParameterValue (id::mode) };
+    std::atomic<float>& styleValue { *state.getRawParameterValue (id::style) };
+    std::atomic<float>& syncLValue { *state.getRawParameterValue (id::syncL) };
+    std::atomic<float>& syncRValue { *state.getRawParameterValue (id::syncR) };
+
     ui::PresetBar presetBar;
     ui::CompareBar compareBar;
     ui::ModeMenu modeMenu;
@@ -448,6 +464,7 @@ OrbitEchoEditor::OrbitEchoEditor (OrbitEchoProcessor& p) : AudioProcessorEditor 
     // Read the saved size first: setting the limits below triggers resized().
     const auto savedWidth = juce::jlimit (kBaseWidth * 3 / 4, kBaseWidth * 2, orbitProcessor.editorWidth.load());
 
+    setOpaque (true); // paint() covers every pixel
     setLookAndFeel (&lookAndFeel);
     tooltips.setLookAndFeel (&lookAndFeel);
     content = std::make_unique<Content> (p, lookAndFeel);

@@ -69,8 +69,8 @@ void Knob::setTitle (const juce::String& t)
 
 void Knob::setKnobColour (juce::Colour c)
 {
-    slider.getProperties().set ("knobColour", c.toString());
-    slider.repaint();
+    if (slider.getProperties().set ("knobColour", c.toString()))
+        slider.repaint();
 }
 
 void Knob::setHero (bool shouldBeHero)
@@ -105,14 +105,18 @@ void Knob::resized()
 
 void Knob::paint (juce::Graphics& g)
 {
+    // While the knob itself is being dragged the title does not need laying out again.
+    const auto titleArea = getLocalBounds().removeFromTop (hero ? kTitleHeight + 6 : kTitleHeight);
+    if (! g.clipRegionIntersects (titleArea))
+        return;
+
     auto* lf = dynamic_cast<OrbitLookAndFeel*> (&getLookAndFeel());
     const auto big = hero || prominent;
     const auto size = hero ? 24.0f : (prominent ? 20.0f : 17.0f);
     g.setFont (lf != nullptr ? lf->font (size, big ? OrbitLookAndFeel::Weight::bold : OrbitLookAndFeel::Weight::semiBold)
                              : juce::Font (juce::FontOptions (size)));
     g.setColour (! isEnabled() || titleDimmed ? colours::textDim : colours::text);
-    g.drawFittedText (big ? title.toUpperCase() : title, getLocalBounds().removeFromTop (hero ? kTitleHeight + 6 : kTitleHeight),
-                      juce::Justification::centred, 1);
+    g.drawFittedText (big ? title.toUpperCase() : title, titleArea, juce::Justification::centred, 1);
 }
 
 } // namespace oe::ui
