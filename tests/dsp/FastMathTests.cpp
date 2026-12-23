@@ -32,7 +32,6 @@ namespace
         round the angle by up to 1e-15 where long double is just double (MSVC, ARM). */
     long double sinReference (double p)
     {
-        constexpr double kTwoPi = 6.283185307179586476925;
         const auto quarter = static_cast<int> (std::floor (4.0 * p + 0.5));
         const auto angle = static_cast<long double> (kTwoPi) * static_cast<long double> (p - 0.25 * quarter);
         switch (quarter % 4)
@@ -47,7 +46,6 @@ namespace
     /** Reference cos (2 pi p), folded in the same way. */
     long double cosReference (double p)
     {
-        constexpr double kTwoPi = 6.283185307179586476925;
         const auto quarter = static_cast<int> (std::floor (4.0 * p + 0.5));
         const auto angle = static_cast<long double> (kTwoPi) * static_cast<long double> (p - 0.25 * quarter);
         switch (quarter % 4)
