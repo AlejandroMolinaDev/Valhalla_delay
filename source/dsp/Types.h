@@ -176,7 +176,14 @@ struct EngineParams
     bool digitalTimeCrossfade = false;
 
     /** Exact comparison: the engine recomputes its control-rate values only when something changed. */
+#if defined(__clang__)
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wfloat-equal"
+#endif
     bool operator== (const EngineParams&) const = default;
+#if defined(__clang__)
+ #pragma clang diagnostic pop
+#endif
 };
 
 /** Equal-power dry/wet law: dry = cos θ, wet = sin θ, θ = mix · π/2. */

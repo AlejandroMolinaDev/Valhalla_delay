@@ -132,12 +132,14 @@ jobs:
       - name: Download pluginval and clap-validator
         shell: bash
         run: |
+          # The Windows image no longer ships unzip in its bash.
+          extract() { if command -v unzip >/dev/null; then unzip -q "$1" -d "$2"; else 7z x -y -o"$2" "$1" >/dev/null; fi; }
           curl -sSfL -o pluginval.zip "https://github.com/Tracktion/pluginval/releases/download/${PLUGINVAL_VERSION}/${{ matrix.pluginval_zip }}"
-          mkdir -p pluginval && unzip -q pluginval.zip -d pluginval
+          mkdir -p pluginval && extract pluginval.zip pluginval
           curl -sSfL -o cv.archive "https://github.com/free-audio/clap-validator/releases/download/${CLAP_VALIDATOR_VERSION}/${{ matrix.clap_validator_archive }}"
           mkdir -p clap-validator
           case "${{ matrix.clap_validator_archive }}" in
-            *.zip) unzip -q cv.archive -d clap-validator ;;
+            *.zip) extract cv.archive clap-validator ;;
             *) tar xzf cv.archive -C clap-validator ;;
           esac
           find clap-validator -type f | head
