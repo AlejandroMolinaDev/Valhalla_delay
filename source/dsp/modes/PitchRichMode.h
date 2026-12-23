@@ -1,5 +1,7 @@
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 
 #include "dsp/core/GrainPitchShifter.h"
@@ -15,14 +17,14 @@ namespace oe::dsp
     (replaces Age) balances lush (0 %) <-> pitch-shifted (100 %) with an
     equal-power law. With high Diffusion this becomes a shimmer reverb. The
     converter runs at full resolution (no Age). */
-class PitchRichMode final : public PitchMode
+class PitchRichMode final : public PitchModeBase
 {
 public:
-    PitchRichMode() noexcept : PitchMode (Mode::PitchRich) {}
+    PitchRichMode() noexcept : PitchModeBase (Mode::PitchRich) {}
 
     void prepare (double sampleRate) override
     {
-        PitchMode::prepare (sampleRate);
+        PitchModeBase::prepare (sampleRate);
         lush.prepare (sampleRate);
         drift.setRate (0.37, sampleRate);
         driftDepth = 0.0015 * sampleRate; // ±1.5 ms chorus drift
@@ -30,7 +32,7 @@ public:
 
     void reset() noexcept override
     {
-        PitchMode::reset();
+        PitchModeBase::reset();
         lush.reset();
         drift.reset();
     }
@@ -55,18 +57,24 @@ public:
         drift.advance();
     }
 
-    float readTap (const FractionalDelayLine& line, double d, int tap) noexcept override
+    float readTap (const DelayReader& line, double d, int tap) noexcept override
     {
-        const auto chorus = driftDepth * drift.value (static_cast<double> (tap) * 977.3);
+        const auto chorus = driftDepth * drift.value (static_cast<double> (tap) * 977.3, driftCache[static_cast<std::size_t> (tap)]);
         const auto lushOut = lush.read (line, std::max (0.0, d + chorus), tap);
         return lushGain * lushOut + shiftGain * shifter.read (line, d, tap);
     }
 
+    void readBlock (ReadBlock& b) noexcept override { runReadBlock (*this, b); }
+
     int quantizerBits() const noexcept override { return -1; }
+
+protected:
+    double maxExcursion (double tapDelay) const noexcept override { return readOffsetSamples (tapDelay) + driftDepth; }
 
 private:
     GrainPitchShifter lush;
     RandomLfo drift { 4242u };
+    std::array<RandomLfo::Cache, kMaxTaps> driftCache;
     double driftDepth = 0.0;
     float lushGain = 0.7071f, shiftGain = 0.7071f;
 };

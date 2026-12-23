@@ -25,7 +25,7 @@ namespace oe::dsp
 
 /** Orchestrates Style + Mode + the feedback loop.
 
-    Per sample:
+    For every sample:
       1. Duck envelope from the dry input.
       2. Record path: Style routes (Drive x input) + Feedback x previous head
          outputs into the two delay lines, through the mode's in-loop chain
@@ -36,9 +36,15 @@ namespace oe::dsp
       4. Wet = Style mix of the heads -> mode wet stage -> Drive compensation ->
          duck -> safety limiter (-0.3 dBFS) -> Width -> equal-power Mix.
 
-    Everything runs sample by sample, and every control-rate update happens on
-    an absolute sample clock (every kControlInterval samples), so the output
-    is bit-identical whatever the host block size is.
+    Control-rate updates happen on an absolute sample clock (every
+    kControlInterval samples). Between two of them the engine has two ways of
+    running those four steps, with the same result to the last bit:
+      - processSteadyBlock: whole stages at a time (up to 32 samples), when the
+        read heads are far enough from the write head and nothing is
+        crossfading. This is the normal case.
+      - processSample: strictly one sample at a time, for very short delays
+        (down to 0 ms) and during mode / style / bypass transitions.
+    So the output is bit-identical whatever the host block size is.
 
     Not thread-safe: prepare()/reset() from the message thread while audio is
     stopped (or from the audio thread itself), process() from the audio thread. */
@@ -59,11 +65,17 @@ public:
     /** Clears every buffer and filter state (no allocation). */
     void reset() noexcept;
 
-    void setParameters (const EngineParams& p) noexcept { params = p; }
+    void setParameters (const EngineParams& p) noexcept
+    {
+        if (p == params)
+            return;
+        params = p;
+        paramsChanged = true;
+    }
     const EngineParams& getParameters() const noexcept { return params; }
 
     /** Host bypass: the dry signal passes, the wet fades out smoothly and the
-        delay lines are then cleared progressively. */
+        delay lines are then cleared. */
     void setBypassed (bool shouldBeBypassed) noexcept { bypassTarget = shouldBeBypassed; }
 
     /** In-place stereo processing (left/right may not alias). Any block size, including 0 and 1. */
@@ -81,6 +93,8 @@ public:
     std::uint64_t getResetCount() const noexcept { return resetCount; }
     std::uint64_t getDiffusionProcessCount() const noexcept { return diffusion.getProcessCount(); }
     double getDiffusionCompensation() const noexcept { return diffusion.compensationSamples(); }
+    /** Forces the sample-by-sample path (reference for the block path in the tests). */
+    void setBlockProcessingEnabled (bool enabled) noexcept { blockProcessing = enabled; }
 
 private:
     struct TimeCrossfade
@@ -92,11 +106,19 @@ private:
     void controlUpdate() noexcept;
     void updateModeContext() noexcept;
     void switchMode (Mode mode, Era era) noexcept;
+    void updateStylePlan() noexcept;
     void applyStylePlan (bool snap) noexcept;
+    void updateTargets (bool snap) noexcept;
     IStyle& styleFor (Style s) noexcept;
+    void clearAudio() noexcept;
     float readHead (IModeProcessor& m, int tap, double delay) noexcept;
     void processRecordChain (float& l, float& r) noexcept;
-    void progressiveClear() noexcept;
+    void finishRecord (float* l, float* r, int n) noexcept;
+    void processSample (float& left, float& right) noexcept;
+    int steadyBlockLength (int available) const noexcept;
+    void processSteadyBlock (float* left, float* right, int n) noexcept;
+    void mixOutput (float* left, float* right, const float* wetL, const float* wetR, const float* duckGain, int n) noexcept;
+    void advanceTransitions() noexcept;
 
     double fs = 0.0;
     EngineParams params;
@@ -130,14 +152,13 @@ private:
     std::array<MotorSmoother, kMaxTaps> tapTime;
     std::array<TimeCrossfade, kMaxTaps> timeXfade;
     MotorSmoother mainDelay;
-    std::array<float, kMaxTaps> heads {};
-    std::array<float, kMaxTaps> prevHeads {};
+    IStyle::HeadRow prevHeads {}; // head outputs of the previous sample (feedback)
     double maxReadDelay = 0.0;
     double glideSeconds = -1.0;
 
     LoopEQ loopEq, wetEq;
     DiffusionNetwork diffusion;
-    DcBlocker dc[2];
+    StereoDcBlocker dc;
     SafetyLimiter limiter;
     Ducker ducker;
 
@@ -148,9 +169,10 @@ private:
     bool needsSnap = true;
     bool bypassTarget = false;
     bool fullyBypassed = false;
-    std::size_t clearPosition = 0;
-    bool clearPending = false;
-    bool diffusionClearPending = false;
+    bool paramsChanged = true;     // since the last control update
+    bool contextChanged = true;    // the active mode has not seen the current context yet
+    bool blockProcessing = true;
+    double wetEnergy = 0.0;
     bool nanDetected = false;
     std::uint64_t resetCount = 0;
     float lastWetRms = 0.0f;

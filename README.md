@@ -11,7 +11,7 @@ principal de pruebas.
 - **17 modos** (Mode) × **5 topologías L/R** (Style) × **3 Eras** — tape, BBD, digital, pitch, frequency shift, phaser.
 - Delay de **0 ms a 20 s**, sincronizable (1/64 … 4 compases, tresillos y con puntillo).
 - Feedback hasta **200 %** con auto-oscilación controlada; nunca supera −0.3 dBFS.
-- **Latencia 0**, CPU baja (≈ 0,7–4 % de un núcleo por instancia a 48 kHz), salida idéntica con cualquier tamaño de bloque.
+- **Latencia 0**, CPU baja (≈ 0,5–2 % de un núcleo por instancia a 48 kHz), salida idéntica con cualquier tamaño de bloque.
 - Interfaz plana de colores cálidos, redimensionable (75–200 %): perilla DELAY con anillos, secciones por color, barra MODE / STYLE / ERA / PRESETS, visualizador de ecos, **28 presets** de fábrica, presets de usuario, A/B y Mix Lock.
 
 ---
@@ -204,7 +204,8 @@ source/          procesador, parámetros (APVTS), editor, gestor de presets
 source/ui/       interfaz (LookAndFeel, Knob, menús, visualizador, barra de presets)
 source/presets/  presets de fábrica (XML embebido; generados por tools/make_presets.py)
 tests/           Catch2: tests del DSP (spec 1–12) y del plugin (13, simulación de hosts, UI)
-tools/           oe_render (render offline / CPU), oe_host_harness (carga el binario como un DAW)
+tools/           oe_render (render offline / CPU), oe_host_harness (carga el binario como un DAW),
+                 null_test/ (compara el sonido muestra a muestra con otra revisión y mide la CPU)
 docs/DSP.md      todas las decisiones de DSP; docs/HOST_TESTING.md checklist manual por DAW
 ```
 

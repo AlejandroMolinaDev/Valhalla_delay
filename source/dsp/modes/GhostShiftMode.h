@@ -1,12 +1,12 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
 
 #include "dsp/core/Compander.h"
 #include "dsp/core/Filters.h"
 #include "dsp/core/FrequencyShifter.h"
 #include "dsp/core/Random.h"
+#include "dsp/core/Saturation.h"
 #include "dsp/modes/IModeProcessor.h"
 #include "dsp/modes/Modulators.h"
 
@@ -38,26 +38,30 @@ public:
     void reset() noexcept override;
     void update (const ModeContext& ctx) noexcept override;
 
+    static constexpr bool kModulated = true;
     void advanceModulation() noexcept override { wow.advance(); }
-    double modulationSamples (const TapLayout& t, double tapDelay) const noexcept override { return wow.at (t, tapDelay); }
+    double variation (const TapLayout& t) noexcept { return wow.variation (t); }
+    double offsetFor (double v, const TapLayout& t, double tapDelay) const noexcept { return wow.offsetFor (v, t, tapDelay); }
+    double modulationSamples (const TapLayout& t, double tapDelay) noexcept override { return offsetFor (variation (t), t, tapDelay); }
+    void readBlock (ReadBlock& b) noexcept override { runReadBlock (*this, b); }
 
-    void processRecord (float& l, float& r) noexcept override;
+    void processRecordBlock (float* l, float* r, int n) noexcept override;
 
     double glideSeconds() const noexcept override { return 0.2; }
     double recordGroupDelaySamples() const noexcept override { return groupDelay; }
 
 private:
-    float processTape (int ch, float x) noexcept;
     double dispersionGroupDelay (double w) const noexcept;
 
     double fs = 48000.0;
     FrequencyShifter shifter;
     RandomModulator wow { 909u };
-    std::array<Svf, 2> gapLoss;
-    std::array<OnePole, 2> noiseHp;
-    std::array<EnvelopeFollower, 2> env;
+    TapeShaper shaper { 0.08f };
+    StereoSvf gapLoss;
+    StereoOnePole noiseHp;
+    EnvelopeFollower env;
     std::array<FastRandom, 2> rng { FastRandom (0x51ED270Bu), FastRandom (0x9B3F1E2Du) };
-    std::array<std::array<double, kMaxDispersion>, 2> apState {};
+    std::array<Double2, kMaxDispersion> apState {};
     int dispersionStages = 0;
     double dispersionCoeff = 0.0;
     float noiseAmount = 0.0f;

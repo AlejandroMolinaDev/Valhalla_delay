@@ -1,7 +1,8 @@
 #pragma once
 
-#include <cstdint>
+#include <array>
 
+#include "dsp/TapPlan.h"
 #include "dsp/Types.h"
 #include "dsp/core/FractionalDelayLine.h"
 
@@ -29,12 +30,19 @@ struct ModeContext
     double mainDelaySamples = 0.0;  // smoothed main delay (tape speed / BBD clock tracking)
 };
 
-/** How a tap relates to the modulation source (set by the Style). */
-struct TapLayout
+/** Request for up to kControlInterval samples of every read head. */
+struct ReadBlock
 {
-    double phaseOffset = 0.0;       // in LFO cycles (periodic) or random steps
-    float polarity = 1.0f;          // -1 = anti-phase
-    std::uint32_t decorrelation = 0; // >0: independent random stream (Quad taps)
+    using HeadRow = std::array<float, kMaxTaps>;
+
+    const std::array<FractionalDelayLine, 2>* lines = nullptr;
+    const TapPlan* plan = nullptr;
+    int n = 0;
+    double maxReadDelay = 0.0;
+    double loopEqDelay = 0.0;                                  // group delay of the loop EQ (0 when out of the loop)
+    double tapDelay[kMaxTaps][kControlInterval];               // gliding delay of each head, samples
+    double diffusionDelay[kControlInterval];                   // centroid compensation of the Diffusion section
+    HeadRow* heads = nullptr;                                  // output, one row per sample
 };
 
 /** Common interface of the 17 algorithms.
@@ -58,24 +66,44 @@ public:
     virtual void reset() noexcept = 0;
     virtual void update (const ModeContext& ctx) noexcept = 0;
 
+    // ---- Read side -------------------------------------------------------
+
     /** Advances the modulation sources by one sample. */
     virtual void advanceModulation() noexcept {}
 
     /** Modulation offset (samples) for one tap whose nominal delay is tapDelay. */
-    virtual double modulationSamples (const TapLayout&, double /*tapDelay*/) const noexcept { return 0.0; }
+    virtual double modulationSamples (const TapLayout&, double /*tapDelay*/) noexcept { return 0.0; }
 
-    virtual float readTap (const FractionalDelayLine& line, double delaySamples, int /*tap*/) noexcept
+    virtual float readTap (const DelayReader& line, double delaySamples, int /*tap*/) noexcept
     {
         return line.readHermite (delaySamples);
     }
 
-    virtual float postRead (int /*tap*/, float x) noexcept { return x; }
+    /** Playback stage applied to the head outputs of one sample. */
+    virtual void postRead (float* /*heads*/, int /*numHeads*/) noexcept {}
 
-    /** Record path, inside the loop (input + feedback -> this -> delay line). */
-    virtual void processRecord (float& l, float& r) noexcept = 0;
+    /** Advances the modulation and reads every head for b.n samples in one
+        call; same result as the per-sample methods above. Only valid when
+        canReadBlock() says so. Implemented with runReadBlock (BlockReader.h). */
+    virtual void readBlock (ReadBlock& b) noexcept = 0;
 
-    /** Out-of-loop processing of the wet signal. */
-    virtual void processWet (float&, float&) noexcept {}
+    /** Whether the next n samples can be read before any of them is recorded.
+        `shortest[t]` is a lower bound of (head delay - filter compensation) and
+        `shortestDelay` of the head delays themselves. */
+    virtual bool canReadBlock (const double* shortest, double shortestDelay, int numTaps, int n) const noexcept
+    {
+        const auto excursion = maxExcursion (shortestDelay);
+        for (int t = 0; t < numTaps; ++t)
+            if (shortest[t] - excursion < static_cast<double> (n + 2))
+                return false;
+        return true;
+    }
+
+    // ---- Record side -----------------------------------------------------
+
+    /** Record path, inside the loop (input + feedback -> this -> delay line),
+        in place. n <= kControlInterval; called with n = 1 on short delays. */
+    virtual void processRecordBlock (float* l, float* r, int n) noexcept = 0;
 
     /** Inertia of the delay-time changes ("motor"), seconds. */
     virtual double glideSeconds() const noexcept { return 0.12; }
@@ -97,7 +125,10 @@ public:
     /** Effective converter bits (Digital / Crystal / Pitch*), -1 if not applicable. */
     virtual int quantizerBits() const noexcept { return -1; }
 
-    unsigned visibleControls() const noexcept { return modeControls (id()); }
+protected:
+    /** Largest amount by which the read point can move closer to the write head
+        than the nominal delay (modulation, grain window). */
+    virtual double maxExcursion (double tapDelay) const noexcept { return 0.45 * tapDelay + 1.0; }
 };
 
 } // namespace oe::dsp

@@ -10,22 +10,31 @@ void LoopEQ::prepare (double newSampleRate)
 {
     sampleRate = newSampleRate;
     lastLow = lastHigh = -1.0;
+    settled = false;
     reset();
 }
 
 void LoopEQ::reset() noexcept
 {
-    for (auto& f : hp)
-        f.reset();
-    for (auto& f : lp)
-        f.reset();
+    hp.reset();
+    lp.reset();
 }
 
-void LoopEQ::setCutoffs (double lowCutHz, double highCutHz, bool snap) noexcept
+void LoopEQ::setCutoffs (float lowCutHz, float highCutHz, bool snap) noexcept
 {
-    lowTargetLog = std::log2 (std::clamp (lowCutHz, 10.0, 2000.0));
-    highTargetLog = std::log2 (std::clamp (highCutHz, 200.0, 20000.0));
+    if (lowCutHz != lowCut || highCutHz != highCut)
+    {
+        lowCut = lowCutHz;
+        highCut = highCutHz;
+        lowTargetLog = std::log2 (std::clamp (static_cast<double> (lowCutHz), 10.0, 2000.0));
+        highTargetLog = std::log2 (std::clamp (static_cast<double> (highCutHz), 200.0, 20000.0));
+        settled = false;
+    }
 
+    if (settled && ! snap)
+        return;
+
+    const auto previousLow = lowLog, previousHigh = highLog;
     if (snap)
     {
         lowLog = lowTargetLog;
@@ -40,6 +49,7 @@ void LoopEQ::setCutoffs (double lowCutHz, double highCutHz, bool snap) noexcept
     }
 
     updateCoefficients();
+    settled = lowLog == previousLow && highLog == previousHigh; // the one-poles stopped moving
 }
 
 void LoopEQ::updateCoefficients() noexcept
@@ -48,29 +58,15 @@ void LoopEQ::updateCoefficients() noexcept
     const auto hi = std::exp2 (highLog);
     if (std::abs (lo - lastLow) > 1.0e-6 * lo)
     {
-        for (auto& f : hp)
-            f.setup (lo, 0.7071068, sampleRate);
+        hp.setup (lo, 0.7071068, sampleRate);
         lastLow = lo;
     }
     if (std::abs (hi - lastHigh) > 1.0e-6 * hi)
     {
-        for (auto& f : lp)
-            f.setup (hi, 0.7071068, sampleRate);
+        lp.setup (hi, 0.7071068, sampleRate);
         lastHigh = hi;
         groupDelay = lowpassGroupDelay (hi, 0.7071068, sampleRate);
     }
-}
-
-void LoopEQ::process (double& l, double& r) noexcept
-{
-    l = lp[0].lowpass (hp[0].highpass (l));
-    r = lp[1].lowpass (hp[1].highpass (r));
-}
-
-double LoopEQ::processMono (int channel, double x) noexcept
-{
-    const auto c = channel != 0 ? 1 : 0;
-    return lp[c].lowpass (hp[c].highpass (x));
 }
 
 } // namespace oe::dsp

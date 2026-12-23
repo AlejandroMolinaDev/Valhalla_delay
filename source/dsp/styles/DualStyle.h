@@ -8,7 +8,7 @@ namespace oe::dsp
 /** Dual: two independent mono delays in parallel (Delay L, Delay R). Each
     channel feeds back into itself only — no cross feedback. Quadrature
     (0° / 90°) modulation. */
-class DualStyle final : public IStyle
+class DualStyle final : public StyleBase<DualStyle>
 {
 public:
     Style id() const noexcept override { return Style::Dual; }
@@ -25,13 +25,13 @@ public:
         out.mainDelay = 0.5 * (p.delayL + p.delayR);
     }
 
-    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept override
+    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept
     {
         recL = inL + fb * prev[0];
         recR = inR + fb * prev[1];
     }
 
-    void wet (const float* taps, float& wetL, float& wetR) const noexcept override
+    void wet (const float* taps, float& wetL, float& wetR) const noexcept
     {
         wetL = taps[0];
         wetR = taps[1];

@@ -9,7 +9,6 @@
 
 #include "TestHelpers.h"
 #include "dsp/core/BitCrusher.h"
-#include "dsp/styles/QuadStyle.h"
 
 using namespace oe;
 using Catch::Approx;

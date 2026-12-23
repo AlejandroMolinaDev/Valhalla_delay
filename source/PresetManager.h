@@ -54,7 +54,6 @@ public:
     bool isOnB() const noexcept { return onB; }
     void selectA();
     void selectB();
-    void copyCurrentToOther();
 
     // Restoring the session's preset name (plugin state) is not a user edit.
     void restoreCurrentName (const juce::String& name);

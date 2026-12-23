@@ -28,18 +28,21 @@ public:
     void reset() noexcept override;
     void update (const ModeContext& ctx) noexcept override;
 
-    void advanceModulation() noexcept override { mod.advance(); }
-    double modulationSamples (const TapLayout& t, double tapDelay) const noexcept override { return mod.at (t, tapDelay); }
+    static constexpr bool kModulated = true;
+    void advanceModulation() noexcept final { mod.advance(); }
+    double variation (const TapLayout& t) const noexcept { return mod.variation (t); }
+    double offsetFor (double v, const TapLayout& t, double tapDelay) const noexcept { return mod.offsetFor (v, t, tapDelay); }
+    double modulationSamples (const TapLayout& t, double tapDelay) noexcept final { return offsetFor (variation (t), t, tapDelay); }
 
-    float postRead (int tap, float x) noexcept override { return bbd.playback (tap, x); }
-    void processRecord (float& l, float& r) noexcept override
-    {
-        l = bbd.record (0, l);
-        r = bbd.record (1, r);
-    }
+    float readTap (const DelayReader& line, double d, int) noexcept final { return line.readHermite (d); }
+    void postRead (float* heads, int numHeads) noexcept final { bbd.playback (heads, numHeads); }
+    void readBlock (ReadBlock& b) noexcept final { runReadBlock (*this, b); }
 
+    void processRecordBlock (float* l, float* r, int n) noexcept final { bbd.recordBlock (l, r, n); }
+
+    double readOffsetSamples (double) const noexcept final { return 0.0; }
     double glideSeconds() const noexcept override { return 0.25; }
-    double recordGroupDelaySamples() const noexcept override { return bbd.groupDelaySamples(); }
+    double recordGroupDelaySamples() const noexcept final { return bbd.groupDelaySamples(); }
 
 private:
     Mode variant;

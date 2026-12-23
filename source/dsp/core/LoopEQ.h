@@ -16,24 +16,26 @@ public:
     void prepare (double sampleRate);
     void reset() noexcept;
 
-    /** Control-rate update (every N samples). */
-    void setCutoffs (double lowCutHz, double highCutHz, bool snap) noexcept;
+    /** Control-rate update (every N samples). Does nothing once the smoothed
+        cutoffs have settled on the current parameters. */
+    void setCutoffs (float lowCutHz, float highCutHz, bool snap) noexcept;
 
-    void process (double& l, double& r) noexcept;
+    Double2 process (Double2 x) noexcept { return lp.lowpass (hp.highpass (x)); }
 
     /** DC group delay of the High Cut section (samples). */
     double groupDelaySamples() const noexcept { return groupDelay; }
-    double processMono (int channel, double x) noexcept;
 
 private:
     void updateCoefficients() noexcept;
 
     double sampleRate = 48000.0;
+    float lowCut = -1.0f, highCut = -1.0f;       // last requested cutoffs (Hz)
+    bool settled = false;
     double lowLog = 0.0, highLog = 0.0;          // smoothed log2 cutoffs
     double lowTargetLog = 0.0, highTargetLog = 0.0;
     double lastLow = -1.0, lastHigh = -1.0;
     double groupDelay = 0.0;
-    Svf hp[2], lp[2];
+    StereoSvf hp, lp;
 };
 
 } // namespace oe::dsp

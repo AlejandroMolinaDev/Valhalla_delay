@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 
 #include "dsp/styles/IStyle.h"
 
@@ -21,7 +22,7 @@ namespace oe::dsp
     a tape echo whose output is muted). Swell: every active head feeds back
     (normalised by the number of heads) — multi-head resonance, pseudo-reverb
     with high Spacing. Taps layout: tap index = 2 * head + (0 = L, 1 = R). */
-class QuadStyle final : public IStyle
+class QuadStyle final : public StyleBase<QuadStyle>
 {
 public:
     static constexpr std::array<double, 4> kUniform { 0.25, 0.5, 0.75, 1.0 };
@@ -58,7 +59,7 @@ public:
         out.mainDelay = p.delayL;
     }
 
-    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept override
+    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept
     {
         float fbL = 0.0f, fbR = 0.0f;
         if (swell && active > 0)
@@ -81,7 +82,7 @@ public:
         recR = inR + fb * fbR;
     }
 
-    void wet (const float* taps, float& wetL, float& wetR) const noexcept override
+    void wet (const float* taps, float& wetL, float& wetR) const noexcept
     {
         float l = 0.0f, r = 0.0f;
         for (std::size_t h = 0; h < 4; ++h)

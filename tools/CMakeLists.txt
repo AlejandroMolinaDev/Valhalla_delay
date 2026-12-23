@@ -14,7 +14,6 @@ target_compile_definitions(oe_host_harness PRIVATE
     JUCE_PLUGINHOST_LV2=0
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_MODAL_LOOPS_PERMITTED=1)
 target_link_libraries(oe_host_harness PRIVATE
     juce::juce_audio_processors

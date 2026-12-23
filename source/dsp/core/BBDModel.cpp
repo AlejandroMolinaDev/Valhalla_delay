@@ -21,33 +21,26 @@ BBDModel::BBDModel (std::uint32_t seed) noexcept
 void BBDModel::prepare (double sampleRate) noexcept
 {
     fs = sampleRate;
-    for (auto& c : compressor)
-        c.setup (fs, 4.0, 60.0, kCompanderRef);
+    compressor.setup (fs, 4.0, 60.0, kCompanderRef);
     // The decoder's detector is a little slower: the pair never tracks perfectly.
     for (auto& e : expander)
         e.setup (fs, 6.0, 80.0, kCompanderRef);
-    for (auto& g : gate)
-        g.setup (fs, 1.0, 60.0);
-    for (auto& t : noiseTilt)
-        t.setup (900.0, fs);
+    gate.setup (fs, 1.0, 60.0);
+    noiseTilt.setup (900.0, fs);
     lastCutoff = -1.0;
     reset();
 }
 
 void BBDModel::reset() noexcept
 {
-    for (auto& f : antiAlias)
-        f.reset();
+    antiAlias.reset();
     for (auto& f : reconstruction)
         f.reset();
-    for (auto& c : compressor)
-        c.reset();
+    compressor.reset();
     for (auto& e : expander)
         e.reset();
-    for (auto& g : gate)
-        g.reset();
-    for (auto& t : noiseTilt)
-        t.reset();
+    gate.reset();
+    noiseTilt.reset();
     clock.reset();
 }
 
@@ -57,11 +50,10 @@ void BBDModel::setBandwidth (double cutoffHz, int order) noexcept
         return;
     lastCutoff = cutoffHz;
     lastOrder = order;
-    for (auto& f : antiAlias)
-        f.setup (cutoffHz, order, fs);
+    antiAlias.setup (cutoffHz, order, fs);
     for (auto& f : reconstruction)
         f.setup (cutoffHz, order, fs);
-    filterGroupDelay = antiAlias[0].groupDelaySamples();
+    filterGroupDelay = antiAlias.groupDelaySamples();
 }
 
 void BBDModel::setNoise (float amount, double clockHz) noexcept
@@ -76,34 +68,41 @@ void BBDModel::setCurves (SatCurve input, SatCurve chip) noexcept
     chipCurve = chip;
 }
 
-float BBDModel::record (int channel, float x) noexcept
+void BBDModel::recordBlock (float* l, float* r, int n) noexcept
 {
-    const auto c = static_cast<std::size_t> (channel);
-    const auto env = gate[c].process (x);
+    auto aa = antiAlias;
+    auto comp = compressor;
+    auto signalGate = gate;
 
-    auto y = saturate (inCurve, x);                                   // input buffer
-    y = static_cast<float> (antiAlias[c].process (static_cast<double> (y)));
-    y = compressor[c].process (y);                                    // 2:1
-    y = saturate (chipCurve, y * kChipHeadroom) / kChipHeadroom;      // chip clipping
-
-    if (noiseAmount > 0.0f)
+    for (int i = 0; i < n; ++i)
     {
-        // Hiss + clock leakage, gated by the signal (silent in silence).
-        const auto g = static_cast<float> (std::min (1.0, env * 30.0));
-        const auto hiss = static_cast<float> (noiseTilt[c].highpass (static_cast<double> (rng[c].nextBipolar())));
-        if (channel == 0)
-            clock.advance();
-        const auto tone = static_cast<float> (clock.value (LfoShape::Sine, channel == 0 ? 0.0 : 0.25));
-        y += g * noiseAmount * (0.006f * hiss + 0.0015f * tone);
-    }
-    return y;
-}
+        const Float2 x (l[i], r[i]);
+        const auto env = signalGate.process (x);
 
-float BBDModel::playback (int head, float x) noexcept
-{
-    const auto h = static_cast<std::size_t> (head);
-    const auto y = static_cast<float> (reconstruction[h].process (static_cast<double> (x)));
-    return expander[h].process (y);                                   // 1:2
+        auto y = saturate (inCurve, x);                                        // input buffer
+        y = toFloat (aa.process (toDouble (y)));
+        y = comp.process (y);                                                  // 2:1
+        y = saturate (chipCurve, y * Float2 (kChipHeadroom)) / Float2 (kChipHeadroom); // chip clipping
+
+        if (noiseAmount > 0.0f)
+        {
+            // Hiss + clock leakage, gated by the signal (silent in silence).
+            const auto g = toFloat (atMost (env * Double2 (30.0), Double2 (1.0)));
+            const Float2 white (rng[0].nextBipolar(), rng[1].nextBipolar());
+            const auto hiss = toFloat (noiseTilt.highpass (toDouble (white)));
+            clock.advance();
+            const Double2 p (clock.getPhase());
+            const auto tone = toFloat (sinTurns (Double2 (p.left(), quarterTurnAhead (p.right()))));
+            y += g * Float2 (noiseAmount) * (Float2 (0.006f) * hiss + Float2 (0.0015f) * tone);
+        }
+
+        l[i] = y.left();
+        r[i] = y.right();
+    }
+
+    antiAlias = aa;
+    compressor = comp;
+    gate = signalGate;
 }
 
 } // namespace oe::dsp

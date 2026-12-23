@@ -1,10 +1,18 @@
 #pragma once
 
 #include <array>
-#include <cstdint>
+#include <cmath>
+#include <functional>
 
 namespace oe::dsp
 {
+
+/** Intentional exact floating-point comparison ("has this value changed at all?"). */
+template <typename T>
+constexpr bool identical (T a, T b) noexcept
+{
+    return std::equal_to<T>() (a, b);
+}
 
 // ---------------------------------------------------------------------------
 // Selectors
@@ -166,14 +174,10 @@ struct EngineParams
 
     /** Internal: digital modes crossfade (instead of glide) on delay-time changes. Off by default. */
     bool digitalTimeCrossfade = false;
+
+    /** Exact comparison: the engine recomputes its control-rate values only when something changed. */
+    bool operator== (const EngineParams&) const = default;
 };
-
-} // namespace oe::dsp
-
-#include <cmath>
-
-namespace oe::dsp
-{
 
 /** Equal-power dry/wet law: dry = cos θ, wet = sin θ, θ = mix · π/2. */
 struct MixGains

@@ -304,6 +304,18 @@ namespace
             });
         }
 
+        // Diffusion switched off while bypassed, then on again after the release.
+        for (int m = 0; m < dsp::kNumModes; ++m)
+        {
+            auto p = baseParams (static_cast<dsp::Mode> (m), dsp::Style::Single, dsp::Era::Present);
+            p.diffAmount = 0.5f;
+            add ("c_diffbypass_" + modeSlug (m), p, 2.4, [] (double t, dsp::EngineParams& q, bool& bypass)
+            {
+                bypass = t >= 0.6 && t < 0.9;
+                q.diffAmount = t >= 0.7 && t < 1.5 ? 0.0f : 0.5f;
+            });
+        }
+
         // Mode changes, slow and faster than the crossfade, in every style.
         for (int s = 0; s < dsp::kNumStyles; ++s)
         {

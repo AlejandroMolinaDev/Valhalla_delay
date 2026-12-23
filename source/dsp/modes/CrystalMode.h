@@ -46,15 +46,24 @@ public:
         mod.update (static_cast<double> (ctx.modRateHz), static_cast<double> (ctx.modDepth), LfoShape::Sine);
     }
 
+    static constexpr bool kModulated = true;
     void advanceModulation() noexcept override { mod.advance(); }
-    double modulationSamples (const TapLayout& t, double tapDelay) const noexcept override { return mod.at (t, tapDelay); }
-    float readTap (const FractionalDelayLine& line, double d, int) noexcept override { return line.readLagrange (d); }
+    double variation (const TapLayout& t) const noexcept { return mod.variation (t); }
+    double offsetFor (double v, const TapLayout& t, double tapDelay) const noexcept { return mod.offsetFor (v, t, tapDelay); }
+    double modulationSamples (const TapLayout& t, double tapDelay) noexcept override { return offsetFor (variation (t), t, tapDelay); }
+    float readTap (const DelayReader& line, double d, int) noexcept override { return line.readLagrange (d); }
+    void readBlock (ReadBlock& b) noexcept override { runReadBlock (*this, b); }
 
-    void processRecord (float& l, float& r) noexcept override
+    void processRecordBlock (float* l, float* r, int n) noexcept override
     {
-        limiter.process (l, r);
-        l = crusher.process (l);
-        r = crusher.process (r);
+        auto lim = limiter;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto y = crusher.process (lim.process (Float2 (l[i], r[i])));
+            l[i] = y.left();
+            r[i] = y.right();
+        }
+        limiter = lim;
     }
 
     double glideSeconds() const noexcept override { return 0.12; }

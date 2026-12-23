@@ -19,10 +19,10 @@ TapeMode::TapeMode (Mode v) noexcept : variant (v), transport (static_cast<std::
 
     switch (variant)
     {
-        case Mode::TapeClean: hfBase = 10000.0; noiseScale = 0.25f; bias = 0.05f; break;
-        case Mode::ReelHiFi:  hfBase = 16000.0; noiseScale = 0.4f;  bias = 0.08f; tracksSpeed = false; break;
-        case Mode::TapeNR:    hfBase = 11500.0; noiseScale = 0.12f; bias = 0.10f; noiseReduction = true; break;
-        default:              hfBase = 7500.0;  noiseScale = 1.0f;  bias = 0.12f; splices = true; break;
+        case Mode::TapeClean: hfBase = 10000.0; noiseScale = 0.25f; shaper.setBias (0.05f); break;
+        case Mode::ReelHiFi:  hfBase = 16000.0; noiseScale = 0.4f;  shaper.setBias (0.08f); tracksSpeed = false; break;
+        case Mode::TapeNR:    hfBase = 11500.0; noiseScale = 0.12f; shaper.setBias (0.10f); noiseReduction = true; break;
+        default:              hfBase = 7500.0;  noiseScale = 1.0f;  shaper.setBias (0.12f); hasSplices = true; break;
     }
 }
 
@@ -30,16 +30,11 @@ void TapeMode::prepare (double sampleRate)
 {
     fs = sampleRate;
     transport.prepare (fs);
-    for (auto& f : preEmph)
-        f.setup (3000.0, fs);
-    for (auto& f : deEmph)
-        f.setup (3000.0, fs);
-    for (auto& f : noiseHp)
-        f.setup (1200.0, fs);
-    for (auto& e : env)
-        e.setup (fs, 1.0, 50.0);
-    for (auto& c : nrEncode)
-        c.setup (fs, 2.0, 40.0, 0.1f);
+    preEmph.setup (3000.0, fs);
+    deEmph.setup (3000.0, fs);
+    noiseHp.setup (1200.0, fs);
+    env.setup (fs, 1.0, 50.0);
+    nrEncode.setup (fs, 2.0, 40.0, 0.1f);
     for (auto& d : nrDecode)
         d.setup (fs, 2.5, 50.0, 0.1f);
 
@@ -55,20 +50,16 @@ void TapeMode::prepare (double sampleRate)
 void TapeMode::reset() noexcept
 {
     transport.reset();
-    for (auto* arr : { &preEmph, &deEmph, &noiseHp })
-        for (auto& f : *arr)
-            f.reset();
-    for (auto& f : gapLoss)
-        f.reset();
-    for (auto& f : headBump)
-        f.reset();
-    for (auto& e : env)
-        e.reset();
-    for (auto& c : nrEncode)
-        c.reset();
+    spliceHistory[0] = transport.getSplice();
+    for (auto* f : { &preEmph, &deEmph, &noiseHp })
+        f->reset();
+    gapLoss.reset();
+    headBump.reset();
+    env.reset();
+    nrEncode.reset();
     for (auto& d : nrDecode)
         d.reset();
-    magnet = { 0.0f, 0.0f };
+    magnet = Float2 (0.0f);
 }
 
 void TapeMode::update (const ModeContext& ctx) noexcept
@@ -81,7 +72,7 @@ void TapeMode::update (const ModeContext& ctx) noexcept
         transport.setFree (static_cast<double> (ctx.modRateHz), ctx.modDepth);
     else
         transport.setDelayLinked (ctx.wow, ctx.flutter, ctx.mainDelaySamples);
-    transport.setSplice (splices ? ctx.age : 0.0f, ctx.mainDelaySamples);
+    transport.setSplice (hasSplices ? ctx.age : 0.0f, ctx.mainDelaySamples);
 
     // --- Era ------------------------------------------------------------------
     double eraHf = 1.0, eraQ = 0.707, bumpDb = 2.0;
@@ -89,17 +80,17 @@ void TapeMode::update (const ModeContext& ctx) noexcept
     {
         case Era::Past:
             eraHf = 0.8; eraQ = 1.1; bumpDb = 2.0;
-            curve = variant == Mode::TapeClean ? SatCurve::Tape : SatCurve::TapeHot;
+            curve = variant == Mode::TapeClean ? Curve::Tape : Curve::TapeHot;
             inputScale = 1.15f;
             break;
         case Era::Present:
             eraHf = 1.0; eraQ = 0.85; bumpDb = 1.5;
-            curve = SatCurve::Tape;
+            curve = Curve::Tape;
             inputScale = 1.0f;
             break;
         case Era::Future:
             eraHf = 1.3; eraQ = 0.707; bumpDb = 0.8;
-            curve = variant == Mode::ReelHiFi ? SatCurve::Clean : SatCurve::Tape;
+            curve = variant == Mode::ReelHiFi ? Curve::Clean : Curve::Tape;
             inputScale = 0.8f;
             break;
     }
@@ -123,16 +114,14 @@ void TapeMode::update (const ModeContext& ctx) noexcept
 
     if (std::abs (hf - lastHf) > 0.5 || std::abs (q - lastQ) > 1.0e-4)
     {
-        for (auto& f : gapLoss)
-            f.setup (hf, q, fs);
+        gapLoss.setup (hf, q, fs);
         lastHf = hf;
         lastQ = q;
         groupDelay = lowpassGroupDelay (hf, q, fs) + onePoleGroupDelay (18000.0, fs);
     }
     if (std::abs (bumpHz - lastBump) > 0.1)
     {
-        for (auto& f : headBump)
-            f.setup (bumpHz, 1.2, fs);
+        headBump.setup (bumpHz, 1.2, fs);
         lastBump = bumpHz;
     }
     bumpGain = static_cast<float> (std::pow (10.0, bumpDb / 20.0) - 1.0);
@@ -148,49 +137,84 @@ void TapeMode::update (const ModeContext& ctx) noexcept
     noiseAmount = ctx.age * noiseScale * 0.02f;
 }
 
-float TapeMode::processChannel (int ch, float x) noexcept
+void TapeMode::processRecordBlock (float* l, float* r, int n) noexcept
 {
-    const auto c = static_cast<std::size_t> (ch);
-    const auto e = env[c].process (x);
+    // Local copies keep the filter states in registers during the loop.
+    auto follower = env;
+    auto pre = preEmph, de = deEmph;
+    auto gap = gapLoss, bump = headBump;
+    auto m = magnet;
+    const auto splicing = transport.hasSplice();
 
-    if (noiseReduction)
+    for (int i = 0; i < n; ++i)
     {
-        // The record amplifier saturates before the NR encoder; otherwise the
-        // 2:1 encoder would hide the Drive from the tape entirely.
-        x = sat::tape (x, bias);
-        x = nrEncode[c].process (x);
+        Float2 x (l[i], r[i]);
+        const auto e = follower.process (x);
+
+        if (noiseReduction)
+        {
+            // The record amplifier saturates before the NR encoder; otherwise the
+            // 2:1 encoder would hide the Drive from the tape entirely.
+            x = shaper.process (x);
+            x = nrEncode.process (x);
+        }
+
+        // Pre-emphasis -> saturation (+ soft hysteresis) -> de-emphasis.
+        auto y = x + Float2 (kEmphasis) * toFloat (pre.highpass (toDouble (x)));
+        const auto in = y * Float2 (inputScale);
+        const auto driven = curve == Curve::Tape ? shaper.process (in)
+                          : curve == Curve::TapeHot ? hotShaper.processHot (in)
+                                                    : sat::clean (in);
+        m += select (abs (driven) > abs (m), Float2 (hystUp), Float2 (hystDown)) * (driven - m);
+        y = m / Float2 (inputScale);
+        y -= Float2 (kEmphasis / (1.0f + kEmphasis)) * toFloat (de.highpass (toDouble (y)));
+
+        // Gap loss + head bump.
+        auto d = gap.lowpass (toDouble (y));
+        d += Double2 (static_cast<double> (bumpGain)) * bump.bandpass (d);
+        y = toFloat (d) * Float2 (chainGain);
+
+        // Asperity (modulation) noise: proportional to the signal envelope.
+        if (noiseAmount > 0.0f)
+        {
+            const Float2 white (rng[0].nextBipolar(), rng[1].nextBipolar());
+            y += Float2 (noiseAmount) * toFloat (e) * toFloat (noiseHp.highpass (toDouble (white)));
+        }
+
+        if (splicing)
+            y = transport.applySplice (y, e, spliceHistory[static_cast<std::size_t> (i)]);
+
+        l[i] = y.left();
+        r[i] = y.right();
     }
 
-    // Pre-emphasis -> saturation (+ soft hysteresis) -> de-emphasis.
-    auto y = x + kEmphasis * static_cast<float> (preEmph[c].highpass (static_cast<double> (x)));
-    const auto in = y * inputScale;
-    const auto driven = curve == SatCurve::Tape ? sat::tape (in, bias) : saturate (curve, in);
-    auto& m = magnet[c];
-    m += (std::abs (driven) > std::abs (m) ? hystUp : hystDown) * (driven - m);
-    y = m / inputScale;
-    y -= (kEmphasis / (1.0f + kEmphasis)) * static_cast<float> (deEmph[c].highpass (static_cast<double> (y)));
-
-    // Gap loss + head bump.
-    auto d = gapLoss[c].lowpass (static_cast<double> (y));
-    d += static_cast<double> (bumpGain) * headBump[c].bandpass (d);
-    y = static_cast<float> (d) * chainGain;
-
-    // Asperity (modulation) noise: proportional to the signal envelope.
-    if (noiseAmount > 0.0f)
-        y += noiseAmount * static_cast<float> (e) * static_cast<float> (noiseHp[c].highpass (static_cast<double> (rng[c].nextBipolar())));
-
-    return transport.applySplice (y, e, ch);
+    env = follower;
+    preEmph = pre;
+    deEmph = de;
+    gapLoss = gap;
+    headBump = bump;
+    magnet = m;
+    spliceHistory[0] = transport.getSplice();
 }
 
-void TapeMode::processRecord (float& l, float& r) noexcept
+void TapeMode::readBlock (ReadBlock& b) noexcept
 {
-    l = processChannel (0, l);
-    r = processChannel (1, r);
+    spliceHistory[0] = transport.getSplice();
+    spliceIndex = spliceStep = 1;
+    runReadBlock (*this, b);
+    spliceIndex = spliceStep = 0;
 }
 
-float TapeMode::postRead (int tap, float x) noexcept
+void TapeMode::postRead (float* heads, int numHeads) noexcept
 {
-    return noiseReduction ? nrDecode[static_cast<std::size_t> (tap)].process (x) : x;
+    if (! noiseReduction)
+        return;
+    for (int h = 0; h < numHeads; h += 2)
+    {
+        const auto y = nrDecode[static_cast<std::size_t> (h / 2)].process (Float2 (heads[h], heads[h + 1]));
+        heads[h] = y.left();
+        heads[h + 1] = y.right();
+    }
 }
 
 } // namespace oe::dsp

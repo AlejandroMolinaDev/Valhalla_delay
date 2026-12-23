@@ -12,7 +12,7 @@ namespace oe::dsp
     L and R combine on every pass (m·L + n·R): with incommensurate ratios such
     as 61.8 % the echo density keeps growing — a pseudo-reverb. Anti-phase
     (0° / 180°) modulation. */
-class RatioStyle final : public IStyle
+class RatioStyle final : public StyleBase<RatioStyle>
 {
 public:
     static constexpr float kCos = 0.81915204f; // cos 35°
@@ -32,13 +32,13 @@ public:
         out.mainDelay = p.delayL;
     }
 
-    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept override
+    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept
     {
         recL = inL + fb * (kCos * prev[0] + kSin * prev[1]);
         recR = inR + fb * (-kSin * prev[0] + kCos * prev[1]);
     }
 
-    void wet (const float* taps, float& wetL, float& wetR) const noexcept override
+    void wet (const float* taps, float& wetL, float& wetR) const noexcept
     {
         wetL = taps[0];
         wetR = taps[1];

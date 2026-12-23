@@ -1,10 +1,9 @@
 #pragma once
 
-#include <array>
-#include <cmath>
 #include <cstdint>
-#include <limits>
 
+#include "dsp/Types.h"
+#include "dsp/core/FastMath.h"
 #include "dsp/core/Random.h"
 
 namespace oe::dsp
@@ -33,62 +32,28 @@ public:
             phase -= kPeriod;
     }
 
-    /** Hashed sequence values around one step, reused while the read point
-        stays inside that step (it changes only a few times per second). */
+    /** Cubic segment around one step for a given read offset, reused while the
+        read point stays inside that step (it changes a few times per second). */
     struct Cache
     {
-        double offset = std::numeric_limits<double>::quiet_NaN();
+        double offset = 0.0;
         std::uint32_t n = 0xFFFFFFFFu;
-        std::array<double, 4> y {};
+        double a = 0.0, b = 0.0, c = 0.0, d = 0.0;
     };
 
-    /** A few caches keyed by the read offset (one per head / per offset in use). */
-    template <std::size_t N>
-    struct CacheSet
-    {
-        std::array<Cache, N> slots {};
-        std::size_t next = 0;
-
-        Cache& forOffset (double offset) noexcept
-        {
-            for (auto& c : slots)
-                if (c.offset == offset)
-                    return c;
-            auto& c = slots[next];
-            next = (next + 1) % N;
-            c.offset = offset;
-            c.n = 0xFFFFFFFFu;
-            return c;
-        }
-    };
-
-    /** Value in roughly [-1, 1] at the current phase + offset (offset in steps). */
-    double value (double offsetSteps = 0.0) const noexcept
-    {
-        Cache scratch;
-        return value (offsetSteps, scratch);
-    }
-
-    /** Same, using (and refreshing) a cache of the four sequence values. */
+    /** Value in [-1, 1] at the current phase + offset (offset in steps, >= 0). */
     double value (double offsetSteps, Cache& cache) const noexcept
     {
         auto p = phase + offsetSteps;
-        p -= std::floor (p / kPeriod) * kPeriod;
+        if (p >= kPeriod)
+            p -= floorFast (p / kPeriod) * kPeriod;
         const auto n = static_cast<std::uint32_t> (p);
         const auto t = p - static_cast<double> (n);
 
-        if (n != cache.n)
-        {
-            cache.n = n;
-            cache.y = { static_cast<double> (sample (n - 1u)), static_cast<double> (sample (n)),
-                        static_cast<double> (sample (n + 1u)), static_cast<double> (sample (n + 2u)) };
-        }
-        const auto y0 = cache.y[0], y1 = cache.y[1], y2 = cache.y[2], y3 = cache.y[3];
+        if (n != cache.n || ! identical (offsetSteps, cache.offset))
+            refresh (cache, n, offsetSteps);
 
-        const auto a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        const auto b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        const auto c = -0.5 * y0 + 0.5 * y2;
-        const auto v = ((a * t + b) * t + c) * t + y1;
+        const auto v = ((cache.a * t + cache.b) * t + cache.c) * t + cache.d;
         return v < -1.0 ? -1.0 : (v > 1.0 ? 1.0 : v);
     }
 
@@ -96,7 +61,18 @@ private:
     static constexpr double kPeriod = 1048576.0; // 2^20 steps
     static constexpr std::uint32_t kMask = (1u << 20) - 1u;
 
-    float sample (std::uint32_t n) const noexcept { return hashBipolar (seed, n & kMask); }
+    double sample (std::uint32_t n) const noexcept { return static_cast<double> (hashBipolar (seed, n & kMask)); }
+
+    void refresh (Cache& cache, std::uint32_t n, double offset) const noexcept
+    {
+        const auto y0 = sample (n - 1u), y1 = sample (n), y2 = sample (n + 1u), y3 = sample (n + 2u);
+        cache.n = n;
+        cache.offset = offset;
+        cache.a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
+        cache.b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
+        cache.c = -0.5 * y0 + 0.5 * y2;
+        cache.d = y1;
+    }
 
     std::uint32_t seed;
     double phase = 0.0, increment = 0.0;

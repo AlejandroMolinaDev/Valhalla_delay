@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "dsp/Types.h"
+#include "dsp/core/Simd.h"
+
 namespace oe::dsp
 {
 
@@ -24,13 +27,50 @@ public:
         float ceiling = 1.0f; // hard safety ceiling after the gain stage
     };
 
-    void prepare (double sampleRate, const Settings& s) noexcept;
-    void reset() noexcept;
-    void process (float& l, float& r) noexcept;
-    float getGain() const noexcept { return static_cast<float> (gain); }
+    void prepare (double sampleRate, const Settings& s) noexcept
+    {
+        threshold = std::pow (10.0, static_cast<double> (s.thresholdDb) / 20.0);
+        ceiling = static_cast<double> (s.ceiling);
+        auto coeff = [sampleRate] (float ms) { return 1.0 - std::exp (-1.0 / (static_cast<double> (ms) * 0.001 * sampleRate)); };
+        attackCoeff = coeff (s.attackMs);
+        releaseFast = coeff (s.releaseFastMs);
+        releaseSlow = coeff (s.releaseSlowMs);
+        rmsCoeff = coeff (300.0f);
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        gain = 1.0;
+        rms = 0.0;
+    }
+
+    Float2 process (Float2 x) noexcept
+    {
+        const auto d = toDouble (x);
+        const auto dl = d.left(), dr = d.right();
+        const auto peak = std::max (std::abs (dl), std::abs (dr));
+        rms += rmsCoeff * (0.5 * (dl * dl + dr * dr) - rms);
+
+        const auto target = peak > threshold ? threshold / peak : 1.0;
+        if (target < gain)
+        {
+            gain += attackCoeff * (target - gain);
+        }
+        else if (! identical (gain, target)) // at rest (gain 1, below threshold) there is nothing to release
+        {
+            // Program dependence: high crest factor (transient material) -> fast release,
+            // dense sustained material -> slow release (less pumping, less distortion).
+            const auto crest = peak / std::sqrt (rms + 1.0e-12);
+            const auto mixAmt = std::clamp ((crest - 1.5) / 4.0, 0.0, 1.0);
+            const auto rel = releaseSlow + mixAmt * (releaseFast - releaseSlow);
+            gain += rel * (target - gain);
+        }
+
+        return toFloat (clamp (d * Double2 (gain), Double2 (-ceiling), Double2 (ceiling)));
+    }
 
 private:
-    double fs = 48000.0;
     double threshold = 0.7, ceiling = 1.0;
     double attackCoeff = 0.0, releaseFast = 0.0, releaseSlow = 0.0, rmsCoeff = 0.0;
     double gain = 1.0, rms = 0.0;
@@ -51,14 +91,14 @@ public:
 
     void reset() noexcept { gain = 1.0; }
 
-    void process (float& l, float& r) noexcept
+    Float2 process (Float2 x) noexcept
     {
         constexpr double threshold = 0.93;
-        const auto peak = static_cast<double> (std::max (std::abs (l), std::abs (r)));
+        const auto peak = static_cast<double> (std::max (std::abs (x.left()), std::abs (x.right())));
         const auto target = peak > threshold ? threshold / peak : 1.0;
         gain = target < gain ? target : gain + release * (target - gain);
-        l = std::clamp (static_cast<float> (static_cast<double> (l) * gain), -kCeiling, kCeiling);
-        r = std::clamp (static_cast<float> (static_cast<double> (r) * gain), -kCeiling, kCeiling);
+        const auto y = toFloat (toDouble (x) * Double2 (gain));
+        return { std::clamp (y.left(), -kCeiling, kCeiling), std::clamp (y.right(), -kCeiling, kCeiling) };
     }
 
 private:

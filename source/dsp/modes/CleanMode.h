@@ -1,6 +1,6 @@
 #pragma once
 
-#include <array>
+#include <algorithm>
 #include <cmath>
 
 #include "dsp/core/Filters.h"
@@ -43,8 +43,7 @@ public:
     void reset() noexcept override
     {
         limiter.reset();
-        for (auto& f : bandwidth)
-            f.reset();
+        bandwidth.reset();
         mod.reset();
     }
 
@@ -53,8 +52,7 @@ public:
         const auto cutoff = std::min (20000.0 * std::pow (1500.0 / 20000.0, static_cast<double> (ctx.age)), 0.45 * fs);
         if (std::abs (cutoff - lastCutoff) > 0.5)
         {
-            for (auto& f : bandwidth)
-                f.setup (cutoff, 2, fs);
+            bandwidth.setup (cutoff, 2, fs);
             lastCutoff = cutoff;
         }
 
@@ -68,25 +66,36 @@ public:
         mod.update (static_cast<double> (ctx.modRateHz), 2.0 * static_cast<double> (ctx.modDepth), shape);
     }
 
+    static constexpr bool kModulated = true;
     void advanceModulation() noexcept override { mod.advance(); }
-    double modulationSamples (const TapLayout& t, double tapDelay) const noexcept override { return mod.at (t, tapDelay); }
-    float readTap (const FractionalDelayLine& line, double d, int) noexcept override { return line.readLagrange (d); }
+    double variation (const TapLayout& t) const noexcept { return mod.variation (t); }
+    double offsetFor (double v, const TapLayout& t, double tapDelay) const noexcept { return mod.offsetFor (v, t, tapDelay); }
+    double modulationSamples (const TapLayout& t, double tapDelay) noexcept override { return offsetFor (variation (t), t, tapDelay); }
+    float readTap (const DelayReader& line, double d, int) noexcept override { return line.readLagrange (d); }
+    void readBlock (ReadBlock& b) noexcept override { runReadBlock (*this, b); }
 
-    void processRecord (float& l, float& r) noexcept override
+    void processRecordBlock (float* l, float* r, int n) noexcept override
     {
-        l = static_cast<float> (bandwidth[0].process (static_cast<double> (l)));
-        r = static_cast<float> (bandwidth[1].process (static_cast<double> (r)));
-        limiter.process (l, r);
+        auto filter = bandwidth;
+        auto lim = limiter;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto y = lim.process (toFloat (filter.process (toDouble (Float2 (l[i], r[i])))));
+            l[i] = y.left();
+            r[i] = y.right();
+        }
+        bandwidth = filter;
+        limiter = lim;
     }
 
     double glideSeconds() const noexcept override { return 0.12; }
     bool isDigital() const noexcept override { return true; }
-    double recordGroupDelaySamples() const noexcept override { return bandwidth[0].groupDelaySamples(); }
+    double recordGroupDelaySamples() const noexcept override { return bandwidth.groupDelaySamples(); }
 
 private:
     double fs = 48000.0;
     double lastCutoff = -1.0;
-    std::array<ButterworthLowpass, 2> bandwidth;
+    StereoButterworth bandwidth;
     TransparentLimiter limiter;
     PeriodicModulator mod;
 };

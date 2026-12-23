@@ -1,6 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <cmath>
+
+#include "dsp/Types.h"
 
 namespace oe::dsp
 {
@@ -24,8 +27,20 @@ public:
         return current;
     }
 
-    T getCurrent() const noexcept { return current; }
-    T getTarget() const noexcept { return target; }
+    /** Writes the next n values. Once the smoother has reached its numerical
+        fixed point the output is a constant and nothing is computed. */
+    void fill (T* out, int n) noexcept
+    {
+        const auto before = current;
+        out[0] = next();
+        if (identical (current, before))
+        {
+            std::fill (out + 1, out + n, current);
+            return;
+        }
+        for (int i = 1; i < n; ++i)
+            out[i] = next();
+    }
 
 private:
     T current {}, target {}, coeff = T (1);
@@ -55,9 +70,25 @@ public:
         return stage2;
     }
 
+    /** Writes the next n values. Once the smoother has reached its numerical
+        fixed point the output is a constant and nothing is computed. */
+    void fill (double* out, int n) noexcept
+    {
+        const auto before1 = stage1, before2 = stage2;
+        out[0] = next();
+        if (identical (stage1, before1) && identical (stage2, before2))
+        {
+            std::fill (out + 1, out + n, stage2);
+            return;
+        }
+        for (int i = 1; i < n; ++i)
+            out[i] = next();
+    }
+
     double getCurrent() const noexcept { return stage2; }
-    double getTarget() const noexcept { return target; }
-    bool isSettled (double tolerance) const noexcept { return std::abs (target - stage2) < tolerance; }
+
+    /** Lower bound of every future value until the target changes. */
+    double lowerBound() const noexcept { return std::min (target, std::min (stage1, stage2)); }
 
 private:
     double stage1 = 0.0, stage2 = 0.0, target = 0.0, coeff = 1.0;

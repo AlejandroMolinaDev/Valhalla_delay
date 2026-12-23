@@ -1,9 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <vector>
 
+#include "dsp/Types.h"
 #include "dsp/core/RandomLfo.h"
 
 namespace oe::dsp
@@ -33,9 +35,9 @@ public:
     void prepare (double sampleRate, double maxSeconds = 20.2);
     void reset() noexcept;
 
-    /** Clears one stage buffer per call (spreads the work over audio blocks).
-        Returns true once every stage is clear. */
-    bool clearStep() noexcept;
+    /** Forgets the recorded audio only (parameters and modulation go on).
+        O(1), real-time safe: see Stage::buffer. */
+    void clearBuffers() noexcept { recorded = 0; }
 
     /** Control rate. referenceDelay in samples (shortest head delay). */
     void setParameters (float amount01, float size01, double referenceDelay, bool snap) noexcept;
@@ -43,10 +45,31 @@ public:
     /** True while the network contributes (amount > 0 or still fading out). */
     bool isActive() const noexcept { return active; }
 
+    /** Processes one sample in place (any state, including the on/off crossfade). */
     void process (float& l, float& r) noexcept;
+
+    /** False while the on/off crossfade runs or the network is about to switch
+        itself off (also right after a snap to 0 %): it must then be processed
+        sample by sample, because the compensation follows the crossfade. */
+    bool isSteady() const noexcept { return ! active || (mixTarget > 0.0 && identical (mix, mixTarget)); }
+
+    /** Processes n <= kControlInterval samples in place, in two steps:
+        `advanceBlock` moves the (audio-independent) stage delays and writes the
+        centroid compensation of every sample, `processBlock` runs the audio. */
+    void advanceBlock (double* compensationOut, int n) noexcept;
+    void processBlock (float* l, float* r, int n) noexcept;
 
     /** Current centroid compensation (samples) for the read heads. */
     double compensationSamples() const noexcept { return compensation; }
+
+    /** Upper bound of the compensation until the parameters change. */
+    double maxCompensationSamples() const noexcept
+    {
+        double sum = 0.0;
+        for (const auto& s : stages[0])
+            sum += std::max (s.delay, s.target);
+        return sum;
+    }
 
     /** Allpass gain for a given Amount (exposed for tests / docs). */
     static double gainForAmount (double amount01) noexcept;
@@ -57,15 +80,21 @@ public:
 private:
     struct Stage
     {
+        // Exact size, no power-of-two padding. Samples older than `recorded`
+        // read as silence, so clearing never touches the memory.
         std::vector<float> buffer;
         std::uint32_t write = 0;
         double delay = 1.0, target = 1.0, maxDelay = 1.0;
         RandomLfo lfo { 1u };
         double modDepth = 0.0;
+        RandomLfo::Cache lfoCache;
         double modNow = 0.0, modStep = 0.0; // modulation evaluated every kModDecimation samples
     };
 
-    float processStage (Stage& s, float x, double g) noexcept;
+    void tickModulation() noexcept;
+
+    template <bool FullyRecorded>
+    void processStage (Stage& s, const double* readDelay, float* x, int n) noexcept;
 
     double fs = 48000.0;
     std::array<std::array<Stage, kStages>, 2> stages;
@@ -75,8 +104,13 @@ private:
     double compensation = 0.0;
     bool active = false;
     std::uint64_t processCount = 0;
-    int clearIndex = 0;
-    int modCountdown = 0;
+    std::uint32_t recorded = 0; // samples written since the last clear (saturates at largestBuffer)
+    std::uint32_t largestBuffer = 0;
+    int samplesToTick = 0;      // until the next modulation update
+
+    // Block scratch, written by advanceBlock and used by processBlock.
+    double readDelays[2][kStages][kControlInterval] {};
+    float gains[kControlInterval] {};
 };
 
 } // namespace oe::dsp

@@ -1,11 +1,12 @@
 #pragma once
 
 #include <algorithm>
-#include <cmath>
+#include <array>
 #include <cstdint>
 
 #include "dsp/core/Lfo.h"
 #include "dsp/core/RandomLfo.h"
+#include "dsp/modes/BlockReader.h"
 #include "dsp/modes/IModeProcessor.h"
 
 namespace oe::dsp
@@ -39,15 +40,18 @@ public:
 
     void advance() noexcept { lfo.advance(); }
 
-    double at (const TapLayout& t, double tapDelay) const noexcept
+    /** LFO value for a tap; taps with the same phase and decorrelation share it. */
+    double variation (const TapLayout& t) const noexcept
     {
         if (depthSamples <= 0.0)
             return 0.0;
-        const auto offset = t.phaseOffset + 0.1618 * static_cast<double> (t.decorrelation);
-        return static_cast<double> (t.polarity) * limitModDepth (depthSamples, tapDelay) * lfo.value (shape, offset);
+        return lfo.value (shape, t.phaseOffset + 0.1618 * static_cast<double> (t.decorrelation));
     }
 
-    double getDepthSamples() const noexcept { return depthSamples; }
+    double offsetFor (double value, const TapLayout& t, double tapDelay) const noexcept
+    {
+        return static_cast<double> (t.polarity) * limitModDepth (depthSamples, tapDelay) * value;
+    }
 
 private:
     double fs = 48000.0;
@@ -63,11 +67,7 @@ public:
     explicit RandomModulator (std::uint32_t seed = 7u) noexcept : lfo (seed) {}
 
     void prepare (double sampleRate) noexcept { fs = sampleRate; }
-    void reset() noexcept
-    {
-        lfo.reset();
-        cache = {};
-    }
+    void reset() noexcept { lfo.reset(); }
 
     void update (double rateHz, double depthSamplesValue) noexcept
     {
@@ -77,19 +77,24 @@ public:
 
     void advance() noexcept { lfo.advance(); }
 
-    double at (const TapLayout& t, double tapDelay) const noexcept
+    double variation (const TapLayout& t) noexcept
     {
         if (depthSamples <= 0.0)
             return 0.0;
         // Each decorrelation index jumps far ahead in the random sequence.
         const auto offset = t.phaseOffset + 4099.37 * static_cast<double> (t.decorrelation);
-        return static_cast<double> (t.polarity) * limitModDepth (depthSamples, tapDelay) * lfo.value (offset, cache.forOffset (offset));
+        return lfo.value (offset, cache[static_cast<std::size_t> (t.slot)]);
+    }
+
+    double offsetFor (double value, const TapLayout& t, double tapDelay) const noexcept
+    {
+        return static_cast<double> (t.polarity) * limitModDepth (depthSamples, tapDelay) * value;
     }
 
 private:
     double fs = 48000.0;
     RandomLfo lfo;
-    mutable RandomLfo::CacheSet<kMaxTaps> cache;
+    std::array<RandomLfo::Cache, kMaxTaps> cache;
     double depthSamples = 0.0;
 };
 

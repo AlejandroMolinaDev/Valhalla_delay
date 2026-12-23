@@ -5,6 +5,7 @@
 
 #include "dsp/TempoSync.h"
 #include "dsp/core/Saturation.h"
+#include "dsp/modes/BlockReader.h"
 #include "dsp/modes/ModeFactory.h"
 
 namespace oe::dsp
@@ -14,7 +15,8 @@ namespace
 {
     constexpr float kLoopClamp = 2.5f;     // last-resort bound inside the loop
     constexpr float kOutputGuard = 1.0e4f; // anything above is treated as a blow-up
-    constexpr std::size_t kClearChunk = 32768;
+    constexpr int kMinBlock = 4;           // shorter runs are not worth the block set-up
+    constexpr int kBlock = kControlInterval;
 
     inline bool isSane (float x) noexcept { return std::abs (x) < kOutputGuard; } // false for NaN / Inf
 } // namespace
@@ -51,8 +53,7 @@ void DelayEngine::prepare (double sampleRate)
     loopEq.prepare (fs);
     wetEq.prepare (fs);
     diffusion.prepare (fs, kMaxDelaySeconds + 0.2);
-    for (auto& d : dc)
-        d.setup (fs, 5.0);
+    dc.setup (fs, 5.0);
     limiter.prepare (fs);
     ducker.prepare (fs);
 
@@ -64,26 +65,26 @@ void DelayEngine::prepare (double sampleRate)
     reset();
 }
 
-void DelayEngine::reset() noexcept
+void DelayEngine::clearAudio() noexcept
 {
     for (auto& line : lines)
         line.clear();
-
     for (auto& m : bankA)
         m->reset();
     for (auto& m : bankB)
         m->reset();
-
     loopEq.reset();
     wetEq.reset();
-    diffusion.reset();
-    for (auto& d : dc)
-        d.reset();
+    dc.reset();
     limiter.reset();
-    ducker.reset();
-
-    heads.fill (0.0f);
     prevHeads.fill (0.0f);
+}
+
+void DelayEngine::reset() noexcept
+{
+    clearAudio();
+    diffusion.reset();
+    ducker.reset();
     for (auto& x : timeXfade)
         x.ramp.finish();
 
@@ -95,8 +96,6 @@ void DelayEngine::reset() noexcept
 
     controlCountdown = 0;
     needsSnap = true;
-    clearPending = false;
-    clearPosition = 0;
     nanDetected = false;
     ++resetCount;
 }
@@ -122,6 +121,7 @@ void DelayEngine::switchMode (Mode mode, Era era) noexcept
     auto& bank = usingBankA ? bankA : bankB;
     current = bank[static_cast<std::size_t> (mode)].get();
     current->reset();
+    contextChanged = true;
     currentMode = mode;
     currentEra = era;
 
@@ -131,7 +131,7 @@ void DelayEngine::switchMode (Mode mode, Era era) noexcept
         modeRamp.finish();
 }
 
-void DelayEngine::applyStylePlan (bool snap) noexcept
+void DelayEngine::updateStylePlan() noexcept
 {
     const auto bpm = sanitiseBpm (params.bpm);
     const auto toSamples = [this] (double ms) { return std::max (0.0, ms) * 0.001 * fs; };
@@ -147,13 +147,21 @@ void DelayEngine::applyStylePlan (bool snap) noexcept
     sp.quadFeedback = params.quadFeedback;
 
     style->plan (sp, plan);
+    plan.finish();
+    for (int t = 0; t < plan.numTaps; ++t)
+    {
+        auto& d = plan.delay[static_cast<std::size_t> (t)];
+        d = std::clamp (d, 0.0, maxReadDelay);
+    }
+}
 
+void DelayEngine::applyStylePlan (bool snap) noexcept
+{
     const auto useCrossfade = params.digitalTimeCrossfade && current->isDigital();
     for (int t = 0; t < plan.numTaps; ++t)
     {
         const auto ti = static_cast<std::size_t> (t);
-        const auto target = std::clamp (plan.delay[ti], 0.0, maxReadDelay);
-        plan.delay[ti] = target;
+        const auto target = plan.delay[ti];
 
         if (snap)
         {
@@ -190,6 +198,11 @@ void DelayEngine::applyStylePlan (bool snap) noexcept
 
 void DelayEngine::updateModeContext() noexcept
 {
+    // The mode coefficients depend on the parameters and on the gliding delay time only.
+    if (! contextChanged && mainDelay.getCurrent() == modeContext.mainDelaySamples)
+        return;
+    contextChanged = false;
+
     auto& c = modeContext;
     c.sampleRate = fs;
     c.era = params.era;
@@ -211,6 +224,37 @@ void DelayEngine::updateModeContext() noexcept
     current->update (c);
     if (previous != nullptr)
         previous->update (c);
+}
+
+void DelayEngine::updateTargets (bool snap) noexcept
+{
+    // Diffusion size is relative to the shortest active head delay.
+    double reference = 0.0;
+    for (int t = 0; t < plan.numTaps; ++t)
+    {
+        const auto d = plan.delay[static_cast<std::size_t> (t)];
+        if (d > 0.0 && (reference <= 0.0 || d < reference))
+            reference = d;
+    }
+    diffusion.setParameters (params.diffAmount, params.diffSize, reference, snap);
+    ducker.setAmount (params.duck);
+
+    // Gains (equal-power mix: dry = cos θ, wet = sin θ).
+    const auto mixGains = equalPowerGains (params.mix);
+    const auto driveDb = std::clamp (params.driveDb, 0.0f, 24.0f);
+    const auto set = [snap] (OnePoleSmoother<float>& smoother, float target)
+    {
+        if (snap)
+            smoother.reset (target);
+        else
+            smoother.setTarget (target);
+    };
+    set (feedbackS, std::clamp (params.feedback, 0.0f, 2.0f));
+    set (dryS, mixGains.dry);
+    set (wetS, mixGains.wet);
+    set (widthS, std::clamp (params.width, -1.0f, 1.0f));
+    set (driveS, dbToGain (driveDb));
+    set (driveCompS, dbToGain (-0.5f * driveDb)); // automatic output compensation: -Drive/2 dB
 }
 
 void DelayEngine::controlUpdate() noexcept
@@ -245,42 +289,20 @@ void DelayEngine::controlUpdate() noexcept
         mainDelay.setTime (fs, glide);
     }
 
+    const auto changed = paramsChanged || snap;
+    paramsChanged = false;
+    if (changed)
+    {
+        updateStylePlan();
+        contextChanged = true;
+    }
     applyStylePlan (snap);
     updateModeContext();
 
-    // Diffusion size is relative to the shortest active head delay.
-    double reference = 0.0;
-    for (int t = 0; t < plan.numTaps; ++t)
-    {
-        const auto d = plan.delay[static_cast<std::size_t> (t)];
-        if (d > 0.0 && (reference <= 0.0 || d < reference))
-            reference = d;
-    }
-    diffusion.setParameters (params.diffAmount, params.diffSize, reference, snap);
-
-    loopEq.setCutoffs (static_cast<double> (params.lowCutHz), static_cast<double> (params.highCutHz), snap);
-    wetEq.setCutoffs (static_cast<double> (params.lowCutHz), static_cast<double> (params.highCutHz), snap);
-    ducker.setAmount (params.duck);
-
-    // Gains (equal-power mix: dry = cos θ, wet = sin θ).
-    const auto mixGains = equalPowerGains (params.mix);
-    const auto driveDb = std::clamp (params.driveDb, 0.0f, 24.0f);
-    const auto targets = std::array<float, 6> {
-        std::clamp (params.feedback, 0.0f, 2.0f),
-        mixGains.dry,
-        mixGains.wet,
-        std::clamp (params.width, -1.0f, 1.0f),
-        dbToGain (driveDb),
-        dbToGain (-0.5f * driveDb) // automatic output compensation: -Drive/2 dB
-    };
-    const std::array<OnePoleSmoother<float>*, 6> smoothers { &feedbackS, &dryS, &wetS, &widthS, &driveS, &driveCompS };
-    for (std::size_t i = 0; i < targets.size(); ++i)
-    {
-        if (snap)
-            smoothers[i]->reset (targets[i]);
-        else
-            smoothers[i]->setTarget (targets[i]);
-    }
+    loopEq.setCutoffs (params.lowCutHz, params.highCutHz, snap);
+    wetEq.setCutoffs (params.lowCutHz, params.highCutHz, snap);
+    if (changed)
+        updateTargets (snap);
 
     if (snap)
         bypassAmount = bypassTarget ? 1.0f : 0.0f;
@@ -288,16 +310,16 @@ void DelayEngine::controlUpdate() noexcept
     needsSnap = false;
 }
 
+// ---------------------------------------------------------------------------
+// One sample at a time
+// ---------------------------------------------------------------------------
 float DelayEngine::readHead (IModeProcessor& m, int tap, double delay) noexcept
 {
     const auto ti = static_cast<std::size_t> (tap);
-    const auto& line = lines[static_cast<std::size_t> (plan.line[ti])];
-    const auto offset = m.readOffsetSamples (delay) + m.recordGroupDelaySamples()
-                      + (m.loopEqInLoop() ? loopEq.groupDelaySamples() : 0.0)
-                      + diffusion.compensationSamples();
-    const auto mod = m.modulationSamples (plan.layout[ti], delay);
-    const auto d = std::clamp (delay + mod - offset, 0.0, maxReadDelay);
-    return m.postRead (tap, m.readTap (line, d, tap));
+    const auto d = readPosition (delay, m.modulationSamples (plan.layout[ti], delay), m.readOffsetSamples (delay),
+                                 m.recordGroupDelaySamples(), m.loopEqInLoop() ? loopEq.groupDelaySamples() : 0.0,
+                                 diffusion.compensationSamples(), maxReadDelay);
+    return m.readTap (lines[static_cast<std::size_t> (plan.line[ti])].reader(), d, tap);
 }
 
 void DelayEngine::processRecordChain (float& l, float& r) noexcept
@@ -305,254 +327,218 @@ void DelayEngine::processRecordChain (float& l, float& r) noexcept
     if (previous != nullptr)
     {
         auto pl = l, pr = r;
-        previous->processRecord (pl, pr);
-        current->processRecord (l, r);
+        previous->processRecordBlock (&pl, &pr, 1);
+        current->processRecordBlock (&l, &r, 1);
         l = pl + modeMix * (l - pl);
         r = pr + modeMix * (r - pr);
     }
     else
     {
-        current->processRecord (l, r);
+        current->processRecordBlock (&l, &r, 1);
     }
 
     // Diffusion (skipped entirely at 0 %).
     if (diffusion.isActive())
         diffusion.process (l, r);
 
+    finishRecord (&l, &r, 1);
+}
+
+/** Last stages of the record path: Loop EQ, DC blocker and safety bound. */
+void DelayEngine::finishRecord (float* l, float* r, int n) noexcept
+{
     // Loop EQ (in the loop for every mode except Crystal).
     const auto curIn = current->loopEqInLoop();
     const auto prevIn = previous != nullptr ? previous->loopEqInLoop() : curIn;
-    if (curIn || prevIn)
-    {
-        auto el = static_cast<double> (l), er = static_cast<double> (r);
-        loopEq.process (el, er);
-        const auto wCur = curIn ? 1.0f : 0.0f;
-        const auto wPrev = prevIn ? 1.0f : 0.0f;
-        const auto w = previous != nullptr ? wPrev + modeMix * (wCur - wPrev) : wCur;
-        l += w * (static_cast<float> (el) - l);
-        r += w * (static_cast<float> (er) - r);
-    }
+    const auto useEq = curIn || prevIn;
+    const auto wCur = curIn ? 1.0f : 0.0f;
+    const auto wPrev = prevIn ? 1.0f : 0.0f;
+    const Float2 w (previous != nullptr ? wPrev + modeMix * (wCur - wPrev) : wCur);
 
-    l = static_cast<float> (dc[0].process (static_cast<double> (l)));
-    r = static_cast<float> (dc[1].process (static_cast<double> (r)));
-
-    if (! isSane (l) || ! isSane (r))
+    auto eq = loopEq;
+    auto blocker = dc;
+    for (int i = 0; i < n; ++i)
     {
-        nanDetected = true;
-        l = r = 0.0f;
+        Float2 x (l[i], r[i]);
+        if (useEq)
+            x += w * (toFloat (eq.process (toDouble (x))) - x);
+        x = toFloat (blocker.process (toDouble (x)));
+
+        auto yl = x.left(), yr = x.right();
+        if (! isSane (yl) || ! isSane (yr))
+        {
+            nanDetected = true;
+            yl = yr = 0.0f;
+        }
+        l[i] = std::clamp (yl, -kLoopClamp, kLoopClamp);
+        r[i] = std::clamp (yr, -kLoopClamp, kLoopClamp);
     }
-    l = std::clamp (l, -kLoopClamp, kLoopClamp);
-    r = std::clamp (r, -kLoopClamp, kLoopClamp);
+    loopEq = eq;
+    dc = blocker;
 }
 
-void DelayEngine::progressiveClear() noexcept
+/** Advances the mode crossfade and the style fade by one sample. */
+void DelayEngine::advanceTransitions() noexcept
 {
-    if (! clearPending)
-        return;
-    std::size_t next = clearPosition;
-    for (auto& line : lines)
-        next = line.clearChunk (clearPosition, kClearChunk);
-    clearPosition = next;
-    if (diffusionClearPending)
+    if (previous != nullptr)
     {
-        if (diffusion.clearStep())
-            diffusionClearPending = false;
-        return;
+        modeMix = modeRamp.next();
+        if (! modeRamp.isActive())
+        {
+            previous = nullptr;
+            modeMix = 1.0f;
+        }
     }
-    if (clearPosition >= lines[0].size())
+
+    if (styleFade == StyleFade::None)
+        return;
+
+    const auto t = styleRamp.next();
+    if (styleFade == StyleFade::Out)
     {
-        clearPending = false;
-        for (auto& m : bankA)
-            m->reset();
-        for (auto& m : bankB)
-            m->reset();
-        loopEq.reset();
-        wetEq.reset();
-        for (auto& d : dc)
-            d.reset();
-        limiter.reset();
-        heads.fill (0.0f);
-        prevHeads.fill (0.0f);
+        styleGain = 1.0f - t;
+        if (! styleRamp.isActive())
+        {
+            currentStyle = pendingStyle;
+            style = &styleFor (currentStyle);
+            updateStylePlan();
+            applyStylePlan (true);
+            paramsChanged = true; // the diffusion reference delay follows at the next control update
+            prevHeads.fill (0.0f);
+            styleFade = StyleFade::In;
+            styleRamp.start (static_cast<int> (0.015 * fs));
+        }
+    }
+    else
+    {
+        styleGain = t;
+        if (! styleRamp.isActive())
+        {
+            styleFade = StyleFade::None;
+            styleGain = 1.0f;
+        }
     }
 }
 
-void DelayEngine::process (float* left, float* right, int numSamples) noexcept
+void DelayEngine::processSample (float& left, float& right) noexcept
 {
-    if (numSamples <= 0 || left == nullptr || right == nullptr || ! isPrepared())
-        return;
+    advanceTransitions();
 
-    // Fully bypassed: the dry signal passes untouched, buffers are cleared in chunks.
-    if (fullyBypassed)
+    const auto inL = left, inR = right;
+    const auto duckGain = ducker.process (inL, inR);
+    const auto fb = feedbackS.next() * ducker.getFeedbackGain();
+    const auto drive = driveS.next();
+
+    // --- Record path (write first: a 0 ms delay reads this very sample) --
+    auto recL = drive * inL, recR = drive * inR;
+    style->recordBlock (&recL, &recR, &prevHeads, &fb, &recL, &recR, 1);
+    processRecordChain (recL, recR);
+    lines[0].push (recL);
+    lines[1].push (recR);
+
+    // --- Read heads --------------------------------------------------
+    current->advanceModulation();
+    if (previous != nullptr)
+        previous->advanceModulation();
+    mainDelay.next();
+
+    const auto crossfadesTime = params.digitalTimeCrossfade && current->isDigital();
+    IStyle::HeadRow heads {}, previousModeHeads {};
+    for (int t = 0; t < plan.numTaps; ++t)
     {
-        if (bypassTarget)
+        const auto ti = static_cast<std::size_t> (t);
+        const auto glided = tapTime[ti].next();
+        auto& xf = timeXfade[ti];
+
+        if (xf.ramp.isActive())
         {
-            progressiveClear();
-            return;
-        }
-
-        // Leaving bypass: finish clearing so no stale echo comes back, restart clean.
-        while (clearPending)
-            progressiveClear();
-        fullyBypassed = false;
-        needsSnap = true;
-        controlCountdown = 0;
-    }
-
-    double wetEnergy = 0.0;
-
-    for (int i = 0; i < numSamples; ++i)
-    {
-        if (controlCountdown <= 0)
-        {
-            controlUpdate();
-            controlCountdown = kControlInterval;
-        }
-        --controlCountdown;
-
-        const auto inL = left[i];
-        const auto inR = right[i];
-
-        // --- Crossfade / fade state ------------------------------------
-        if (previous != nullptr)
-        {
-            modeMix = modeRamp.next();
-            if (! modeRamp.isActive())
+            const auto a = xf.ramp.next();
+            const auto read = [&] (IModeProcessor& m)
             {
-                previous = nullptr;
-                modeMix = 1.0f;
-            }
-        }
-
-        if (styleFade != StyleFade::None)
-        {
-            const auto t = styleRamp.next();
-            if (styleFade == StyleFade::Out)
-            {
-                styleGain = 1.0f - t;
-                if (! styleRamp.isActive())
-                {
-                    currentStyle = pendingStyle;
-                    style = &styleFor (currentStyle);
-                    applyStylePlan (true);
-                    prevHeads.fill (0.0f);
-                    styleFade = StyleFade::In;
-                    styleRamp.start (static_cast<int> (0.015 * fs));
-                }
-            }
-            else
-            {
-                styleGain = t;
-                if (! styleRamp.isActive())
-                {
-                    styleFade = StyleFade::None;
-                    styleGain = 1.0f;
-                }
-            }
-        }
-
-        const auto duckGain = ducker.process (inL, inR);
-        const auto fb = feedbackS.next() * ducker.getFeedbackGain();
-        const auto drive = driveS.next();
-
-        // --- Record path (write first: a 0 ms delay reads this very sample) --
-        float recL = 0.0f, recR = 0.0f;
-        style->record (drive * inL, drive * inR, prevHeads.data(), fb, recL, recR);
-        processRecordChain (recL, recR);
-        lines[0].push (recL);
-        lines[1].push (recR);
-
-        // --- Read heads --------------------------------------------------
-        current->advanceModulation();
-        if (previous != nullptr)
-            previous->advanceModulation();
-        mainDelay.next();
-
-        for (int t = 0; t < plan.numTaps; ++t)
-        {
-            const auto ti = static_cast<std::size_t> (t);
-            const auto glided = tapTime[ti].next();
-            auto& xf = timeXfade[ti];
-
-            auto readBoth = [&] (double d)
-            {
-                auto v = readHead (*current, t, d);
-                if (previous != nullptr)
-                {
-                    const auto pv = readHead (*previous, t, d);
-                    v = pv + modeMix * (v - pv);
-                }
-                return v;
+                const auto va = readHead (m, t, xf.from);
+                const auto vb = readHead (m, t, xf.to);
+                return va + a * (vb - va);
             };
-
-            float v;
-            if (xf.ramp.isActive())
-            {
-                const auto a = xf.ramp.next();
-                const auto va = readBoth (xf.from);
-                const auto vb = readBoth (xf.to);
-                v = va + a * (vb - va);
-                if (! xf.ramp.isActive())
-                    xf.from = xf.to;
-            }
-            else
-            {
-                v = readBoth (params.digitalTimeCrossfade && current->isDigital() ? xf.to : glided);
-            }
-            heads[ti] = v * styleGain;
-        }
-
-        // --- Wet ---------------------------------------------------------
-        float wetL = 0.0f, wetR = 0.0f;
-        style->wet (heads.data(), wetL, wetR);
-
-        if (previous != nullptr)
-        {
-            auto pl = wetL, pr = wetR;
-            previous->processWet (pl, pr);
-            current->processWet (wetL, wetR);
-            wetL = pl + modeMix * (wetL - pl);
-            wetR = pr + modeMix * (wetR - pr);
+            heads[ti] = read (*current);
+            if (previous != nullptr)
+                previousModeHeads[ti] = read (*previous);
+            if (! xf.ramp.isActive())
+                xf.from = xf.to;
         }
         else
         {
-            current->processWet (wetL, wetR);
+            const auto d = crossfadesTime ? xf.to : glided;
+            heads[ti] = readHead (*current, t, d);
+            if (previous != nullptr)
+                previousModeHeads[ti] = readHead (*previous, t, d);
         }
+    }
 
-        // Crystal: Low/High Cut on the wet output instead of inside the loop.
-        const auto curOut = ! current->loopEqInLoop();
-        const auto prevOut = previous != nullptr ? ! previous->loopEqInLoop() : curOut;
-        if (curOut || prevOut)
-        {
-            auto el = static_cast<double> (wetL), er = static_cast<double> (wetR);
-            wetEq.process (el, er);
-            const auto wCur = curOut ? 1.0f : 0.0f;
-            const auto wPrev = prevOut ? 1.0f : 0.0f;
-            const auto w = previous != nullptr ? wPrev + modeMix * (wCur - wPrev) : wCur;
-            wetL += w * (static_cast<float> (el) - wetL);
-            wetR += w * (static_cast<float> (er) - wetR);
-        }
+    current->postRead (heads.data(), plan.numTaps);
+    if (previous != nullptr)
+    {
+        previous->postRead (previousModeHeads.data(), plan.numTaps);
+        for (std::size_t t = 0; t < heads.size(); ++t)
+            heads[t] = previousModeHeads[t] + modeMix * (heads[t] - previousModeHeads[t]);
+    }
+    for (auto& h : heads)
+        h *= styleGain;
 
-        const auto wetGain = driveCompS.next() * duckGain;
-        wetL *= wetGain;
-        wetR *= wetGain;
-        limiter.process (wetL, wetR);
+    // --- Wet ---------------------------------------------------------
+    float wetL = 0.0f, wetR = 0.0f;
+    style->wetBlock (&heads, &wetL, &wetR, 1);
 
-        const auto w = widthS.next();
+    // Crystal: Low/High Cut on the wet output instead of inside the loop.
+    const auto curOut = ! current->loopEqInLoop();
+    const auto prevOut = previous != nullptr ? ! previous->loopEqInLoop() : curOut;
+    if (curOut || prevOut)
+    {
+        const auto wCur = curOut ? 1.0f : 0.0f;
+        const auto wPrev = prevOut ? 1.0f : 0.0f;
+        const auto w = previous != nullptr ? wPrev + modeMix * (wCur - wPrev) : wCur;
+        const Float2 x (wetL, wetR);
+        const auto y = x + Float2 (w) * (toFloat (wetEq.process (toDouble (x))) - x);
+        wetL = y.left();
+        wetR = y.right();
+    }
+
+    mixOutput (&left, &right, &wetL, &wetR, &duckGain, 1);
+    prevHeads = heads;
+}
+
+/** Drive compensation, duck, safety limiter, Width, Mix and bypass. */
+void DelayEngine::mixOutput (float* left, float* right, const float* wetL, const float* wetR, const float* duckGain, int n) noexcept
+{
+    float driveComp[kBlock], width[kBlock], dryGain[kBlock], wetGain[kBlock];
+    driveCompS.fill (driveComp, n);
+    widthS.fill (width, n);
+    dryS.fill (dryGain, n);
+    wetS.fill (wetGain, n);
+
+    auto lim = limiter;
+    auto energy = wetEnergy;
+    for (int i = 0; i < n; ++i)
+    {
+        const auto wet = lim.process (Float2 (wetL[i], wetR[i]) * Float2 (driveComp[i] * duckGain[i]));
+        const auto limL = wet.left(), limR = wet.right();
+
+        const auto w = width[i];
         const auto a = 0.5f * (1.0f + w);
         const auto b = 0.5f * (1.0f - w);
-        const auto outWetL = a * wetL + b * wetR;
-        const auto outWetR = b * wetL + a * wetR;
-        const auto el2 = static_cast<double> (outWetL);
-        const auto er2 = static_cast<double> (outWetR);
-        wetEnergy += 0.5 * (el2 * el2 + er2 * er2);
+        const auto outWetL = a * limL + b * limR;
+        const auto outWetR = b * limL + a * limR;
+        const auto el = static_cast<double> (outWetL);
+        const auto er = static_cast<double> (outWetR);
+        energy += 0.5 * (el * el + er * er);
 
         bypassAmount = bypassTarget ? std::min (1.0f, bypassAmount + bypassStep)
                                     : std::max (0.0f, bypassAmount - bypassStep);
         const auto byp = bypassAmount;
-        const auto dryG = dryS.next();
-        const auto wetG = wetS.next() * (1.0f - byp);
+        const auto dryG = dryGain[i];
+        const auto wetG = wetGain[i] * (1.0f - byp);
         const auto dryMix = dryG + byp * (1.0f - dryG);
 
+        const auto inL = left[i], inR = right[i];
         auto outL = dryMix * inL + wetG * outWetL;
         auto outR = dryMix * inR + wetG * outWetR;
         if (! isSane (outL) || ! isSane (outR))
@@ -563,8 +549,138 @@ void DelayEngine::process (float* left, float* right, int numSamples) noexcept
         }
         left[i] = outL;
         right[i] = outR;
+    }
+    limiter = lim;
+    wetEnergy = energy;
+}
 
-        prevHeads = heads;
+// ---------------------------------------------------------------------------
+// Whole stages at a time
+// ---------------------------------------------------------------------------
+
+/** Number of samples (0 = use the sample path) that can be processed stage by
+    stage: the heads must only read audio recorded before the block. */
+int DelayEngine::steadyBlockLength (int available) const noexcept
+{
+    const auto n = std::min (available, kBlock);
+    if (n < kMinBlock || ! blockProcessing || previous != nullptr || styleFade != StyleFade::None
+        || params.digitalTimeCrossfade || ! diffusion.isSteady())
+        return 0;
+    for (int t = 0; t < plan.numTaps; ++t)
+        if (timeXfade[static_cast<std::size_t> (t)].ramp.isActive())
+            return 0;
+
+    // Upper bound of everything that moves the read point towards the write head.
+    const auto compensation = current->recordGroupDelaySamples()
+                            + (current->loopEqInLoop() ? loopEq.groupDelaySamples() : 0.0)
+                            + (diffusion.isActive() ? diffusion.maxCompensationSamples() : diffusion.compensationSamples());
+    double shortest[kMaxTaps] {};
+    auto shortestDelay = maxReadDelay;
+    for (int t = 0; t < plan.numTaps; ++t)
+    {
+        const auto d = tapTime[static_cast<std::size_t> (t)].lowerBound();
+        shortest[t] = d - compensation;
+        shortestDelay = std::min (shortestDelay, d);
+    }
+    return current->canReadBlock (shortest, shortestDelay, plan.numTaps, n) ? n : 0;
+}
+
+void DelayEngine::processSteadyBlock (float* left, float* right, int n) noexcept
+{
+    // --- Control signals ---------------------------------------------
+    float duckGain[kBlock], fb[kBlock], drive[kBlock], recL[kBlock], recR[kBlock];
+    feedbackS.fill (fb, n);
+    driveS.fill (drive, n);
+    for (int i = 0; i < n; ++i)
+    {
+        duckGain[i] = ducker.process (left[i], right[i]);
+        fb[i] *= ducker.getFeedbackGain();
+        recL[i] = drive[i] * left[i];
+        recR[i] = drive[i] * right[i];
+    }
+
+    // --- Read heads (they only see audio recorded before this block) --
+    std::array<IStyle::HeadRow, kBlock + 1> rows; // rows[0] = sample before the block
+    rows[0] = prevHeads;
+
+    ReadBlock block;
+    block.lines = &lines;
+    block.plan = &plan;
+    block.n = n;
+    block.maxReadDelay = maxReadDelay;
+    block.loopEqDelay = current->loopEqInLoop() ? loopEq.groupDelaySamples() : 0.0;
+    block.heads = rows.data() + 1;
+    double unusedMain[kBlock];
+    mainDelay.fill (unusedMain, n);
+    for (int t = 0; t < plan.numTaps; ++t)
+        tapTime[static_cast<std::size_t> (t)].fill (block.tapDelay[t], n);
+    const auto diffusing = diffusion.isActive();
+    if (diffusing)
+        diffusion.advanceBlock (block.diffusionDelay, n);
+    else
+        std::fill_n (block.diffusionDelay, n, diffusion.compensationSamples());
+    current->readBlock (block);
+
+    // --- Record path ---------------------------------------------------
+    style->recordBlock (recL, recR, rows.data(), fb, recL, recR, n);
+    current->processRecordBlock (recL, recR, n);
+    if (diffusing)
+        diffusion.processBlock (recL, recR, n);
+    finishRecord (recL, recR, n);
+    lines[0].pushBlock (recL, n);
+    lines[1].pushBlock (recR, n);
+
+    // --- Wet -----------------------------------------------------------
+    float wetL[kBlock], wetR[kBlock];
+    style->wetBlock (rows.data() + 1, wetL, wetR, n);
+    if (! current->loopEqInLoop()) // Crystal: Low/High Cut on the wet output instead of inside the loop
+        for (int i = 0; i < n; ++i)
+        {
+            const Float2 x (wetL[i], wetR[i]);
+            const auto y = x + (toFloat (wetEq.process (toDouble (x))) - x);
+            wetL[i] = y.left();
+            wetR[i] = y.right();
+        }
+
+    mixOutput (left, right, wetL, wetR, duckGain, n);
+    prevHeads = rows[static_cast<std::size_t> (n)];
+}
+
+void DelayEngine::process (float* left, float* right, int numSamples) noexcept
+{
+    if (numSamples <= 0 || left == nullptr || right == nullptr || ! isPrepared())
+        return;
+
+    // Fully bypassed: the dry signal passes untouched.
+    if (fullyBypassed)
+    {
+        if (bypassTarget)
+            return;
+        fullyBypassed = false;
+        needsSnap = true;
+        controlCountdown = 0;
+    }
+
+    wetEnergy = 0.0;
+    for (int i = 0; i < numSamples;)
+    {
+        if (controlCountdown <= 0)
+        {
+            controlUpdate();
+            controlCountdown = kControlInterval;
+        }
+
+        const auto run = std::min (controlCountdown, numSamples - i);
+        controlCountdown -= run;
+        const auto end = i + run;
+
+        if (const auto n = steadyBlockLength (run); n > 0)
+        {
+            processSteadyBlock (left + i, right + i, n);
+            i += n;
+        }
+        for (; i < end; ++i)
+            processSample (left[i], right[i]);
     }
 
     lastWetRms = static_cast<float> (std::sqrt (wetEnergy / static_cast<double> (numSamples)));
@@ -575,9 +691,8 @@ void DelayEngine::process (float* left, float* right, int numSamples) noexcept
     if (bypassTarget && bypassAmount >= 1.0f)
     {
         fullyBypassed = true;
-        clearPending = true;
-        diffusionClearPending = true;
-        clearPosition = 0;
+        clearAudio(); // no stale echo comes back when the bypass is released
+        diffusion.clearBuffers();
     }
 }
 

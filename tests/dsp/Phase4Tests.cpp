@@ -86,12 +86,13 @@ TEST_CASE ("Frequency shifter: the Hilbert pair is in quadrature, the shift is l
         const auto n = static_cast<int> (kFs);
         for (int k = 0; k < n; ++k)
         {
-            const auto r = fsh.hilbert (0, std::sin (2.0 * dsp::kPi * hz * k / kFs));
+            const auto r = fsh.hilbert (dsp::Double2 (std::sin (2.0 * dsp::kPi * hz * k / kFs)));
             if (k > n / 4)
             {
-                ii += r.i * r.i;
-                qq += r.q * r.q;
-                iq += r.i * r.q;
+                const auto i = r.i.left(), q = r.q.left();
+                ii += i * i;
+                qq += q * q;
+                iq += i * q;
             }
         }
         INFO (hz << " Hz: corr " << iq / std::sqrt (ii * qq) << " power ratio " << qq / ii);

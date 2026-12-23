@@ -1,7 +1,5 @@
 #pragma once
 
-#include <array>
-
 #include "dsp/Types.h"
 #include "dsp/core/BitCrusher.h"
 #include "dsp/core/Filters.h"
@@ -27,8 +25,7 @@ public:
 
     void reset() noexcept
     {
-        for (auto& f : antiAlias)
-            f.reset();
+        antiAlias.reset();
     }
 
     /** bits: converter bits (24 = transparent). */
@@ -47,23 +44,28 @@ public:
             case Era::Present: cutoff = 14000.0; order = 2; curve = SatCurve::Soft;      break;
             case Era::Future:  cutoff = 19500.0; order = 2; curve = SatCurve::Clean;     break;
         }
-        for (auto& f : antiAlias)
-            f.setup (cutoff, order, fs);
+        antiAlias.setup (cutoff, order, fs);
     }
 
-    void process (float& l, float& r) noexcept
+    void processBlock (float* l, float* r, int n) noexcept
     {
-        l = crusher.process (saturate (curve, static_cast<float> (antiAlias[0].process (static_cast<double> (l)))));
-        r = crusher.process (saturate (curve, static_cast<float> (antiAlias[1].process (static_cast<double> (r)))));
+        auto filter = antiAlias;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto y = crusher.process (saturate (curve, toFloat (filter.process (toDouble (Float2 (l[i], r[i]))))));
+            l[i] = y.left();
+            r[i] = y.right();
+        }
+        antiAlias = filter;
     }
 
-    double groupDelaySamples() const noexcept { return antiAlias[0].groupDelaySamples(); }
+    double groupDelaySamples() const noexcept { return antiAlias.groupDelaySamples(); }
     int bits() const noexcept { return crusher.getBits(); }
 
 private:
     double fs = 48000.0;
     int lastEra = -1;
-    std::array<ButterworthLowpass, 2> antiAlias;
+    StereoButterworth antiAlias;
     BitCrusher crusher;
     SatCurve curve = SatCurve::Soft;
 };

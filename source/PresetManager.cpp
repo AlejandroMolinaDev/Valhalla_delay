@@ -233,8 +233,3 @@ void PresetManager::selectB()
         slotB = createPresetXml ("AB", "AB"); // first visit: B starts as a copy of A
     onB = true;
 }
-
-void PresetManager::copyCurrentToOther()
-{
-    captureSlot (onB ? slotA : slotB);
-}

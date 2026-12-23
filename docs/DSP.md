@@ -40,13 +40,19 @@ zero-delay feedback loop is not computable.
 
 ## 2. Block-size and sample-rate independence
 
-* Everything is processed sample by sample; there are no block-sized scratch
-  buffers, so hosts may send blocks of any size, including blocks larger than
-  announced in `prepareToPlay` (FL Studio does this when "fixed size buffers" is
-  off) and blocks of 0 or 1 samples.
+* Hosts may send blocks of any size, including blocks larger than announced in
+  `prepareToPlay` (FL Studio does this when "fixed size buffers" is off) and
+  blocks of 0 or 1 samples: nothing is sized from the host block.
 * Control-rate work (filter coefficients, delay-time targets, mode updates) runs
   every 32 samples on an **absolute sample clock** that persists across blocks.
   Output is bit-identical for any block segmentation (test 11).
+* Between two control updates the engine normally runs **stage by stage** over up
+  to 32 samples (read heads → feedback matrix → mode chain → diffusion → loop EQ
+  → delay lines → output). That is only valid when no head can read a sample of
+  the same run, so the engine computes a lower bound of every read position
+  first; very short delays and mode / style / bypass transitions use the
+  sample-by-sample path. Both paths share the same kernels and give the same
+  output to the last bit (`tests/dsp/BlockPathTests.cpp`).
 * Times are defined in milliseconds/Hz and converted with the actual sample rate.
 
 ## 3. Delay lines and times
@@ -103,8 +109,10 @@ the delay buffers are kept.
 * NaN/Inf anywhere → the sample is replaced (silence in the loop, dry at the
   output) and the whole engine is reset at the end of the block.
 * Host bypass: a linear 30 ms ramp fades the wet out while the dry passes; then
-  the dry passes untouched and the delay lines are cleared in 32k-sample chunks
-  per block (no CPU spike). Leaving bypass restarts from clean buffers.
+  the dry passes untouched and the delay lines are cleared. Clearing is O(1):
+  each line counts the samples recorded since the last clear and anything older
+  reads as silence, so no megabyte-sized memset runs on the audio thread.
+  Leaving bypass restarts from clean buffers.
 
 ## 6. Mix, Width, Drive
 
@@ -385,11 +393,11 @@ percent of one core of the CI-class x86-64 container used for development):
 
 | | Single | Quad | PingPong | Single + Diffusion 60 % |
 |---|---|---|---|---|
-| Digital / Clean / LoFi | ~0.7 % | ~1.3 % | ~0.7 % | ~1.2 % |
-| Pitch / Pitch Reverse / Pitch Duck | ~0.9 % | ~1.7 % | ~0.9 % | ~1.4 % |
-| BBD family | ~1.2 % | ~2.4 % | ~1.3 % | ~1.8 % |
-| Tape family | ~1.4 % | ~3.5 % | ~1.5 % | ~2.2 % |
-| Pitch Rich (worst case) | ~1.5 % | ~3.9 % | ~1.6 % | ~2.3 % |
+| Digital / Clean / Crystal / LoFi | ~0.45 % | ~1.1 % | ~0.45 % | ~1.0 % |
+| Pitch / Pitch Reverse / Pitch Duck | ~0.5 % | ~1.1 % | ~0.5 % | ~1.0 % |
+| BBD family, Ghost Shift, Phaser | ~0.7 % | ~1.3 % | ~0.7 % | ~1.2 % |
+| Tape family | ~0.7 % | ~1.7 % | ~0.7 % | ~1.2 % |
+| Pitch Rich (worst case) | ~0.8 % | ~2.1 % | ~0.8 % | ~1.3 % |
 
 Optimisations that do not change the sound: diffusion modulation evaluated every 16 samples
 with linear ramps (it moves at 0.2–0.8 Hz); the Duck gain law (log/pow) evaluated every 16
@@ -399,6 +407,22 @@ smoothstep of a triangle (C¹, overlap-add to exactly 1) instead of sin²; filte
 only recomputed when their control value changes; Diffusion 0 % skips the network entirely.
 All of them are keyed to the engine's absolute sample clock, so the output stays bit-identical
 for any block segmentation.
+
+* L and R are independent, so filters, saturators, followers, the phaser, the
+  frequency shifter and the compander process both channels in one two-lane
+  register (`core/Simd.h`: SSE2, NEON or plain scalar code). Only IEEE-exact
+  operations are used (no reciprocal estimates, no fused multiply-add), so the
+  result equals the scalar code. Phases, filter coefficients and filter states
+  stay in `double`.
+* `core/FastMath.h` replaces the libm calls that ran once or more per sample.
+  The polynomials are accurate to < 1e-15 (checked against libm in
+  `tests/dsp/FastMathTests.cpp`); they are not audio-grade approximations.
+* Coefficients and gains are recomputed only when a parameter or the gliding
+  delay time changes; smoothers that have converged cost nothing.
+* `tools/null_test/run.sh [--bench] <git-ref>` renders several hundred scenarios
+  with a reference version and with the working tree, compares them sample by
+  sample and optionally benchmarks both. Run it after any change in `source/dsp`
+  that is not meant to change the sound.
 
 ## 14. Real-time rules
 

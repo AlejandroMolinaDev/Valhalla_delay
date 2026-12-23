@@ -1,6 +1,6 @@
 #pragma once
 
-#include <cmath>
+#include "dsp/core/FastMath.h"
 
 namespace oe::dsp
 {
@@ -18,15 +18,15 @@ enum class LfoShape
     Hump            // asymmetric "gravity" curve, mostly one-sided
 };
 
-/** Evaluates a periodic shape at a phase in [0, 1). Output in [-1, 1]. */
+/** Evaluates a periodic shape at a phase >= 0 (in cycles). Output in [-1, 1]. */
 inline double lfoShape (LfoShape shape, double phase) noexcept
 {
-    phase -= std::floor (phase);
+    phase -= floorFast (phase);
 
     switch (shape)
     {
         case LfoShape::Sine:
-            return std::sin (kTwoPi * phase);
+            return sinTurns (phase);
 
         case LfoShape::Triangle:
             return phase < 0.25 ? 4.0 * phase
@@ -44,8 +44,9 @@ inline double lfoShape (LfoShape shape, double phase) noexcept
 
         case LfoShape::SmoothSquare:
         {
-            const auto s = std::sin (kTwoPi * phase);
-            return std::tanh (4.0 * s) / std::tanh (4.0);
+            constexpr double tanh4 = 0.99932929973906704379;
+            const auto e = expFast (-8.0 * sinTurns (phase)); // tanh (x) = (1 - e^-2x) / (1 + e^-2x), x = 4 sin
+            return ((1.0 - e) / (1.0 + e)) / tanh4;
         }
 
         case LfoShape::Ramp:
@@ -54,12 +55,12 @@ inline double lfoShape (LfoShape shape, double phase) noexcept
             if (phase < 1.0 - fall)
                 return -1.0 + 2.0 * phase / (1.0 - fall);
             const auto u = (phase - (1.0 - fall)) / fall;
-            return 1.0 - 2.0 * (0.5 - 0.5 * std::cos (kPi * u));
+            return 1.0 - 2.0 * (0.5 - 0.5 * sinTurns (quarterTurnAhead (0.5 * u)));
         }
 
         case LfoShape::Hump:
         {
-            const auto s = std::sin (kPi * phase);
+            const auto s = sinTurns (0.5 * phase);
             return 2.0 * s * s * s - 1.0;
         }
     }
@@ -72,7 +73,7 @@ class Lfo
 {
 public:
     void setRate (double hz, double sampleRate) noexcept { increment = sampleRate > 0.0 ? hz / sampleRate : 0.0; }
-    void reset (double startPhase = 0.0) noexcept { phase = startPhase - std::floor (startPhase); }
+    void reset (double startPhase = 0.0) noexcept { phase = startPhase - floorFast (startPhase); }
 
     void advance() noexcept
     {

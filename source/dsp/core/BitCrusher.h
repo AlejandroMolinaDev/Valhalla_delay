@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "dsp/core/FastMath.h"
+
 namespace oe::dsp
 {
 
@@ -32,6 +34,9 @@ public:
         // Lowest gain range: 2^-15 (~-90 dBFS); below it the step is constant.
         floorLevel = 1.0f / 32768.0f;
         floorStep = std::ldexp (floorLevel, -(bits - 1));
+        const auto drop = static_cast<std::uint32_t> (24 - bits); // mantissa bits removed
+        half = drop > 0 ? 1u << (drop - 1u) : 0u;
+        keepMask = ~((1u << drop) - 1u);
     }
 
     int getBits() const noexcept { return bits; }
@@ -42,30 +47,38 @@ public:
             return x;
 
         if (std::abs (x) < floorLevel)
-            return std::round (x / floorStep) * floorStep;
+            return roundFast (x / floorStep) * floorStep;
 
         // Round the IEEE-754 mantissa to (bits - 1) explicit bits.
         std::uint32_t u;
         std::memcpy (&u, &x, sizeof (u));
-        const auto drop = static_cast<std::uint32_t> (23 - (bits - 1));
-        const auto half = 1u << (drop - 1u);
-        u = (u + half) & ~((1u << drop) - 1u);
+        u = (u + half) & keepMask;
         float y;
         std::memcpy (&y, &u, sizeof (y));
         return y;
     }
 
+    Float2 process (Float2 x) const noexcept
+    {
+        return bits >= 24 ? x : Float2 (process (x.left()), process (x.right()));
+    }
+
 private:
     int bits = 24;
+    std::uint32_t half = 0, keepMask = 0xFFFFFFFFu;
     float floorLevel = 1.0f / 32768.0f;
     float floorStep = 0.0f;
 };
 
 /** Plain linear (fixed-point) quantiser, used by the LoFi mode. */
-inline float quantizeLinear (float x, float bits) noexcept
+class LinearQuantizer
 {
-    const auto levels = std::exp2 (std::max (1.0f, bits) - 1.0f);
-    return std::round (x * levels) / levels;
-}
+public:
+    void setBits (float bits) noexcept { levels = std::exp2 (std::max (1.0f, bits) - 1.0f); }
+    float process (float x) const noexcept { return roundFast (x * levels) / levels; }
+
+private:
+    float levels = 512.0f;
+};
 
 } // namespace oe::dsp

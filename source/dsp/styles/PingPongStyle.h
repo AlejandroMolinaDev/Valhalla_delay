@@ -8,7 +8,7 @@ namespace oe::dsp
 /** PingPong: L+R is summed into the left delay; the left output feeds the
     right delay and the right output feeds back into the left one. Independent
     L and R times. Anti-phase (0° / 180°) modulation. */
-class PingPongStyle final : public IStyle
+class PingPongStyle final : public StyleBase<PingPongStyle>
 {
 public:
     Style id() const noexcept override { return Style::PingPong; }
@@ -25,13 +25,13 @@ public:
         out.mainDelay = 0.5 * (p.delayL + p.delayR);
     }
 
-    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept override
+    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept
     {
         recL = 0.5f * (inL + inR) + fb * prev[1];
         recR = fb * prev[0];
     }
 
-    void wet (const float* taps, float& wetL, float& wetR) const noexcept override
+    void wet (const float* taps, float& wetL, float& wetR) const noexcept
     {
         wetL = taps[0];
         wetR = taps[1];

@@ -2,6 +2,8 @@
 
 #include <array>
 
+#include "dsp/core/FastMath.h"
+
 namespace oe::dsp
 {
 
@@ -20,27 +22,54 @@ public:
     void prepare (double sampleRate) noexcept;
     void reset() noexcept;
 
-    void setShift (double shiftHz, double detuneHz) noexcept;
+    void setShift (double shiftHz, double detuneHz) noexcept
+    {
+        increment = Double2 ((shiftHz + 0.5 * detuneHz) / fs, (shiftHz - 0.5 * detuneHz) / fs);
+    }
 
-    void process (float& l, float& r) noexcept;
+    /** Hilbert pair of both channels for one sample. */
+    struct IQ
+    {
+        Double2 i, q;
+    };
+
+    IQ hilbert (Double2 x) noexcept
+    {
+        auto a = x, b = x;
+        for (std::size_t i = 0; i < pathA.size(); ++i)
+        {
+            a = pathA[i].process (a);
+            b = pathB[i].process (b);
+        }
+        const auto inPhase = delayedA; // path A delayed by one sample is in phase ...
+        delayedA = a;
+        return { inPhase, b };         // ... path B leads it by 90°
+    }
+
+    Float2 process (Float2 input) noexcept
+    {
+        const auto iq = hilbert (toDouble (input));
+        // With Q leading I by 90°, I·cos + Q·sin is the upper sideband (shift up for positive Hz).
+        const auto y = toFloat (iq.i * sinTurns (quarterTurnAhead (phase)) + iq.q * sinTurns (phase));
+
+        phase += increment; // |increment| < 1
+        phase = select (phase < Double2 (1.0), phase, phase - Double2 (1.0));
+        phase = select (phase < Double2 (0.0), phase + Double2 (1.0), phase);
+        return y;
+    }
 
     /** Group delay of the in-phase path around 1 kHz (samples), for echo-time compensation. */
     double groupDelaySamples() const noexcept { return groupDelay; }
 
-    /** Hilbert pair for one sample (exposed for tests): returns {I, Q}. */
-    struct IQ
-    {
-        double i, q;
-    };
-    IQ hilbert (int channel, double x) noexcept;
-
 private:
     struct Section
     {
-        double a2 = 0.0, x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0;
-        double process (double x) noexcept
+        double a2 = 0.0;
+        Double2 x1 {}, x2 {}, y1 {}, y2 {};
+
+        Double2 process (Double2 x) noexcept
         {
-            const auto y = a2 * (x + y2) - x2;
+            const auto y = Double2 (a2) * (x + y2) - x2;
             x2 = x1;
             x1 = x;
             y2 = y1;
@@ -50,10 +79,8 @@ private:
     };
 
     double fs = 48000.0;
-    std::array<std::array<Section, 4>, 2> pathA, pathB;
-    std::array<double, 2> delayedA {};
-    std::array<double, 2> phase {};
-    std::array<double, 2> increment {};
+    std::array<Section, 4> pathA, pathB;
+    Double2 delayedA {}, phase {}, increment {};
     double groupDelay = 0.0;
 };
 

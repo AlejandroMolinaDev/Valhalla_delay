@@ -3,7 +3,7 @@
 #include <array>
 
 #include "dsp/Types.h"
-#include "dsp/modes/IModeProcessor.h"
+#include "dsp/TapPlan.h"
 
 namespace oe::dsp
 {
@@ -20,21 +20,14 @@ struct StyleParams
     QuadFeedback quadFeedback = QuadFeedback::Repeat;
 };
 
-/** Read heads requested by a Style for the current control period. */
-struct TapPlan
-{
-    int numTaps = 2;
-    std::array<double, kMaxTaps> delay {};       // target delay, samples
-    std::array<int, kMaxTaps> line {};           // 0 = left delay line, 1 = right
-    std::array<TapLayout, kMaxTaps> layout {};   // modulation relationship
-    double mainDelay = 0.0;                      // drives tape speed / BBD clock tracking
-};
-
 /** L/R topology: which heads are read, how the input and the feedback are
     routed into the two delay lines, and how the heads form the wet output. */
 class IStyle
 {
 public:
+    /** Head outputs of consecutive samples, one row per sample. */
+    using HeadRow = std::array<float, kMaxTaps>;
+
     virtual ~IStyle() = default;
 
     virtual Style id() const noexcept = 0;
@@ -43,12 +36,40 @@ public:
     virtual void plan (const StyleParams& p, TapPlan& out) noexcept = 0;
 
     /** Signal written into the left/right delay line before the mode chain,
-        from the (driven) input and the previous sample's head outputs. */
-    virtual void record (float inL, float inR, const float* prevTaps, float feedback,
-                         float& recL, float& recR) const noexcept = 0;
+        from the (driven) input and the head outputs of the previous sample:
+        `previous[i]` holds the heads of the sample before i. rec* may alias in*. */
+    virtual void recordBlock (const float* inL, const float* inR, const HeadRow* previous, const float* feedback,
+                              float* recL, float* recR, int n) const noexcept = 0;
 
-    /** Wet output from the current head outputs. */
-    virtual void wet (const float* taps, float& wetL, float& wetR) const noexcept = 0;
+    /** Wet output from the head outputs. */
+    virtual void wetBlock (const HeadRow* heads, float* wetL, float* wetR, int n) const noexcept = 0;
+};
+
+/** Implements the block loops of a Style from its two per-sample equations
+    (`record` and `wet`), which are inlined into them. */
+template <typename Derived>
+class StyleBase : public IStyle
+{
+public:
+    void recordBlock (const float* inL, const float* inR, const HeadRow* previous, const float* feedback,
+                      float* recL, float* recR, int n) const noexcept final
+    {
+        const auto& self = static_cast<const Derived&> (*this);
+        for (int i = 0; i < n; ++i)
+        {
+            float l = 0.0f, r = 0.0f;
+            self.record (inL[i], inR[i], previous[i].data(), feedback[i], l, r);
+            recL[i] = l;
+            recR[i] = r;
+        }
+    }
+
+    void wetBlock (const HeadRow* heads, float* wetL, float* wetR, int n) const noexcept final
+    {
+        const auto& self = static_cast<const Derived&> (*this);
+        for (int i = 0; i < n; ++i)
+            self.wet (heads[i].data(), wetL[i], wetR[i]);
+    }
 };
 
 } // namespace oe::dsp

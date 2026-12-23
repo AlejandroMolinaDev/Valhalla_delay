@@ -7,6 +7,7 @@
 #include "dsp/core/Random.h"
 #include "dsp/core/Saturation.h"
 #include "dsp/core/TapeTransport.h"
+#include "dsp/modes/BlockReader.h"
 #include "dsp/modes/IModeProcessor.h"
 
 namespace oe::dsp
@@ -35,20 +36,34 @@ public:
     void reset() noexcept override;
     void update (const ModeContext& ctx) noexcept override;
 
-    void advanceModulation() noexcept override { transport.advance(); }
-    double modulationSamples (const TapLayout& t, double tapDelay) const noexcept override
+    static constexpr bool kModulated = true;
+    void advanceModulation() noexcept final
     {
-        return transport.modulation (t, tapDelay);
+        transport.advance();
+        spliceHistory[static_cast<std::size_t> (spliceIndex)] = transport.getSplice();
+        spliceIndex += spliceStep;
     }
+    double variation (const TapLayout& t) noexcept { return transport.speedVariation (t); }
+    double offsetFor (double v, const TapLayout& t, double tapDelay) const noexcept { return TapeTransport::readOffset (v, t, tapDelay); }
+    double modulationSamples (const TapLayout& t, double tapDelay) noexcept final { return offsetFor (variation (t), t, tapDelay); }
 
-    float postRead (int tap, float x) noexcept override;
-    void processRecord (float& l, float& r) noexcept override;
+    float readTap (const DelayReader& line, double d, int) noexcept final { return line.readHermite (d); }
+    void postRead (float* heads, int numHeads) noexcept final;
+    void readBlock (ReadBlock& b) noexcept final;
 
+    void processRecordBlock (float* l, float* r, int n) noexcept final;
+
+    double readOffsetSamples (double) const noexcept final { return 0.0; }
     double glideSeconds() const noexcept override { return variant == Mode::ReelHiFi ? 0.20 : 0.35; }
-    double recordGroupDelaySamples() const noexcept override { return groupDelay; }
+    double recordGroupDelaySamples() const noexcept final { return groupDelay; }
 
 private:
-    float processChannel (int ch, float x) noexcept;
+    enum class Curve
+    {
+        Tape,    // asymmetric soft curve (even harmonics), progressive
+        TapeHot, // lower knee and stronger compression (Past era)
+        Clean    // very soft, high threshold (Reel HiFi, Future era)
+    };
 
     Mode variant;
     double fs = 48000.0;
@@ -58,12 +73,13 @@ private:
     double hfBase = 7500.0;    // gap-loss cutoff at the reference speed (150 ms)
     bool tracksSpeed = true;
     float noiseScale = 1.0f;
-    bool splices = false;
+    bool hasSplices = false;
     bool noiseReduction = false;
-    float bias = 0.12f;
+    TapeShaper shaper { 0.12f };
+    TapeShaper hotShaper { 0.2f };
 
     // Current state
-    SatCurve curve = SatCurve::Tape;
+    Curve curve = Curve::Tape;
     float inputScale = 1.0f;
     float noiseAmount = 0.0f;
     float hystUp = 1.0f, hystDown = 1.0f;
@@ -72,13 +88,19 @@ private:
     float bumpGain = 0.0f;
     float chainGain = 1.0f;
 
-    std::array<OnePole, 2> preEmph, deEmph, noiseHp;
-    std::array<Svf, 2> gapLoss, headBump;
-    std::array<EnvelopeFollower, 2> env;
+    StereoOnePole preEmph, deEmph, noiseHp;
+    StereoSvf gapLoss, headBump;
+    EnvelopeFollower env;
     std::array<FastRandom, 2> rng;
-    std::array<float, 2> magnet {};
-    std::array<Compressor2to1, 2> nrEncode;
-    std::array<Expander1to2, kMaxTaps> nrDecode;
+    Float2 magnet {};
+    Compressor2to1 nrEncode;
+    std::array<Expander1to2, kMaxTaps / 2> nrDecode; // one per pair of heads
+
+    // The record path of sample i uses the splice state left by sample i - 1.
+    // In block mode the heads (and the transport) run first, so the states are
+    // kept: spliceHistory[i] = state seen by the record path of sample i.
+    std::array<TapeTransport::Splice, kControlInterval + 1> spliceHistory {};
+    int spliceIndex = 0, spliceStep = 0;
 };
 
 } // namespace oe::dsp

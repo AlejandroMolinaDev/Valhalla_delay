@@ -4,6 +4,7 @@
 
 #include "dsp/core/BitCrusher.h"
 #include "dsp/core/ReversePitchShifter.h"
+#include "dsp/modes/BlockReader.h"
 #include "dsp/modes/DigitalColor.h"
 #include "dsp/modes/IModeProcessor.h"
 
@@ -44,9 +45,21 @@ public:
 
     void advanceModulation() noexcept override { reverse.advance(); }
 
-    float readTap (const FractionalDelayLine& line, double d, int tap) noexcept override { return reverse.read (line, d, tap); }
+    static constexpr bool kModulated = false;
+    float readTap (const DelayReader& line, double d, int tap) noexcept override { return reverse.read (line, d, tap); }
+    void readBlock (ReadBlock& b) noexcept override { runReadBlock (*this, b); }
 
-    void processRecord (float& l, float& r) noexcept override { color.process (l, r); }
+    /** The grains start at the write head, so a block can only be read while
+        none of them is close to it. */
+    bool canReadBlock (const double* shortest, double, int numTaps, int n) const noexcept override
+    {
+        for (int t = 0; t < numTaps; ++t)
+            if (! reverse.canReadAhead (t, shortest[t], n))
+                return false;
+        return true;
+    }
+
+    void processRecordBlock (float* l, float* r, int n) noexcept override { color.processBlock (l, r, n); }
 
     double glideSeconds() const noexcept override { return 0.12; }
     bool isDigital() const noexcept override { return true; }

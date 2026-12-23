@@ -3,8 +3,6 @@
 #include <algorithm>
 #include <cmath>
 
-#include "dsp/core/Saturation.h"
-
 namespace oe::dsp
 {
 
@@ -14,10 +12,8 @@ void GhostShiftMode::prepare (double sampleRate)
     shifter.prepare (fs);
     wow.prepare (fs);
     wow.update (0.35, 0.00015 * fs); // subtle fixed hi-fi transport drift
-    for (auto& f : noiseHp)
-        f.setup (1200.0, fs);
-    for (auto& e : env)
-        e.setup (fs, 1.0, 50.0);
+    noiseHp.setup (1200.0, fs);
+    env.setup (fs, 1.0, 50.0);
     lastHf = -1.0;
     reset();
 }
@@ -26,14 +22,10 @@ void GhostShiftMode::reset() noexcept
 {
     shifter.reset();
     wow.reset();
-    for (auto& f : gapLoss)
-        f.reset();
-    for (auto& f : noiseHp)
-        f.reset();
-    for (auto& e : env)
-        e.reset();
-    for (auto& ch : apState)
-        ch.fill (0.0);
+    gapLoss.reset();
+    noiseHp.reset();
+    env.reset();
+    apState.fill (Double2 (0.0));
 }
 
 double GhostShiftMode::dispersionGroupDelay (double w) const noexcept
@@ -50,8 +42,7 @@ void GhostShiftMode::update (const ModeContext& ctx) noexcept
     const auto hf = std::min (ctx.era == Era::Past ? 12000.0 : (ctx.era == Era::Present ? 16000.0 : 19000.0), 0.45 * fs);
     if (std::abs (hf - lastHf) > 0.5)
     {
-        for (auto& f : gapLoss)
-            f.setup (hf, 0.7071, fs);
+        gapLoss.setup (hf, 0.7071, fs);
         lastHf = hf;
     }
 
@@ -72,41 +63,46 @@ void GhostShiftMode::update (const ModeContext& ctx) noexcept
                + (dispersionStages > 0 ? dispersionGroupDelay (w1k) : 0.0);
 }
 
-float GhostShiftMode::processTape (int ch, float x) noexcept
+void GhostShiftMode::processRecordBlock (float* l, float* r, int n) noexcept
 {
-    const auto c = static_cast<std::size_t> (ch);
-    const auto e = env[c].process (x);
-    auto y = sat::tape (x, 0.08f);
-    y = static_cast<float> (gapLoss[c].lowpass (static_cast<double> (y)));
-    if (noiseAmount > 0.0f)
-        y += noiseAmount * static_cast<float> (e) * static_cast<float> (noiseHp[c].highpass (static_cast<double> (rng[c].nextBipolar())));
-    return y;
-}
-
-void GhostShiftMode::processRecord (float& l, float& r) noexcept
-{
-    l = processTape (0, l);
-    r = processTape (1, r);
-    shifter.process (l, r);
-
-    if (dispersionStages > 0)
+    // Tape stage and frequency shifter.
+    auto follower = env;
+    auto gap = gapLoss;
+    for (int i = 0; i < n; ++i)
     {
-        float* io[2] { &l, &r };
-        const auto a = dispersionCoeff;
-        for (std::size_t ch = 0; ch < 2; ++ch)
+        const Float2 x (l[i], r[i]);
+        const auto e = follower.process (x);
+        auto y = toFloat (gap.lowpass (toDouble (shaper.process (x))));
+        if (noiseAmount > 0.0f)
         {
-            auto x = static_cast<double> (*io[ch]);
-            auto& s = apState[ch];
-            for (int i = 0; i < dispersionStages; ++i)
-            {
-                // Transposed direct form II all-pass: y = a x + s; s = x - a y.
-                auto& z = s[static_cast<std::size_t> (i)];
-                const auto y = a * x + z;
-                z = x - a * y;
-                x = y;
-            }
-            *io[ch] = static_cast<float> (x);
+            const Float2 white (rng[0].nextBipolar(), rng[1].nextBipolar());
+            y += Float2 (noiseAmount) * toFloat (e) * toFloat (noiseHp.highpass (toDouble (white)));
         }
+        y = shifter.process (y);
+        l[i] = y.left();
+        r[i] = y.right();
+    }
+    env = follower;
+    gapLoss = gap;
+
+    if (dispersionStages == 0)
+        return;
+
+    // Dispersion chain. Transposed direct form II all-pass: y = a x + s; s = x - a y.
+    const Double2 a (dispersionCoeff);
+    for (int i = 0; i < n; ++i)
+    {
+        auto x = toDouble (Float2 (l[i], r[i]));
+        for (int k = 0; k < dispersionStages; ++k)
+        {
+            auto& z = apState[static_cast<std::size_t> (k)];
+            const auto y = a * x + z;
+            z = x - a * y;
+            x = y;
+        }
+        const auto out = toFloat (x);
+        l[i] = out.left();
+        r[i] = out.right();
     }
 }
 

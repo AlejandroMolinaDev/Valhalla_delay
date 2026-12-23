@@ -2,8 +2,6 @@
 #include "PluginEditor.h"
 #include "PresetManager.h"
 
-#include "dsp/TempoSync.h"
-
 namespace
 {
     const juce::Identifier kStateType { "OrbitEchoState" };

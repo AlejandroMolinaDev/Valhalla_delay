@@ -1,11 +1,11 @@
 #pragma once
 
-#include <cmath>
+#include "dsp/core/FastMath.h"
 
 namespace oe::dsp
 {
 
-/** Sample-rate reduction by fractional sample-and-hold (LoFi).
+/** Stereo sample-rate reduction by fractional sample-and-hold (LoFi).
 
     No interpolation and no reconstruction: the held steps alias freely, which
     is the point. The hold rate is continuous (`ratio` = new rate / host
@@ -18,18 +18,18 @@ public:
     void reset() noexcept
     {
         phase = 1.0;
-        held = 0.0f;
+        held = Float2 (0.0f);
     }
 
     void setRatio (double newRatio) noexcept { ratio = newRatio <= 0.0 ? 1.0 : (newRatio > 1.0 ? 1.0 : newRatio); }
     double getRatio() const noexcept { return ratio; }
 
-    float process (float x) noexcept
+    Float2 process (Float2 x) noexcept
     {
         phase += ratio;
         if (phase >= 1.0)
         {
-            phase -= std::floor (phase);
+            phase -= floorFast (phase);
             held = x;
         }
         return held;
@@ -40,7 +40,7 @@ public:
 
 private:
     double ratio = 1.0, phase = 1.0;
-    float held = 0.0f;
+    Float2 held {};
 };
 
 } // namespace oe::dsp

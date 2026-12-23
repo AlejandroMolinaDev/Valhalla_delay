@@ -20,7 +20,7 @@ namespace
 
 double DiffusionNetwork::gainForAmount (double amount01) noexcept
 {
-    // Calibrated (tests/dsp/DiffusionTests.cpp): 68 % -> equal attack/decay,
+    // Calibrated (tests/dsp/Phase3Tests.cpp): 68 % -> equal attack/decay,
     // 91 % -> dense reverb with Feedback 0 %.
     const auto a = std::clamp (amount01, 0.0, 1.0);
     return 0.866 * std::pow (a, 1.53); // g(0.68) = 0.48, g(0.91) = 0.75
@@ -30,6 +30,7 @@ void DiffusionNetwork::prepare (double sampleRate, double maxSeconds)
 {
     fs = sampleRate;
     const auto total = maxSeconds * fs;
+    largestBuffer = 0;
     for (int ch = 0; ch < 2; ++ch)
         for (int i = 0; i < kStages; ++i)
         {
@@ -38,7 +39,8 @@ void DiffusionNetwork::prepare (double sampleRate, double maxSeconds)
             s.maxDelay = std::max (4.0, ratio * total * 1.04);
             const auto size = static_cast<std::size_t> (std::ceil (s.maxDelay + 0.01 * fs)) + 4;
             if (s.buffer.size() != size)
-                s.buffer.assign (size, 0.0f);
+                std::vector<float> (size, 0.0f).swap (s.buffer); // also frees the old block when shrinking
+            largestBuffer = std::max (largestBuffer, static_cast<std::uint32_t> (size));
             s.lfo.setSeed (static_cast<std::uint32_t> (101 + 17 * i + 1009 * ch));
             // Advanced once every kModDecimation samples (slow drift, 0.2-0.8 Hz).
             s.lfo.setRate (0.21 + 0.07 * i + 0.03 * ch, fs / kModDecimation);
@@ -55,30 +57,16 @@ void DiffusionNetwork::reset() noexcept
     for (auto& ch : stages)
         for (auto& s : ch)
         {
-            std::fill (s.buffer.begin(), s.buffer.end(), 0.0f);
             s.write = 0;
             s.delay = s.target;
             s.lfo.reset();
             s.modNow = s.modStep = 0.0;
         }
-    modCountdown = 0;
+    recorded = 0;
+    samplesToTick = 0;
     g = gTarget;
     mix = mixTarget;
     active = mix > 0.0;
-}
-
-bool DiffusionNetwork::clearStep() noexcept
-{
-    if (clearIndex >= 2 * kStages)
-    {
-        clearIndex = 0;
-        return true;
-    }
-    auto& s = stages[static_cast<std::size_t> (clearIndex / kStages)][static_cast<std::size_t> (clearIndex % kStages)];
-    std::fill (s.buffer.begin(), s.buffer.end(), 0.0f);
-    s.write = 0;
-    ++clearIndex;
-    return false;
 }
 
 void DiffusionNetwork::setParameters (float amount01, float size01, double referenceDelay, bool snap) noexcept
@@ -110,28 +98,120 @@ void DiffusionNetwork::setParameters (float amount01, float size01, double refer
         active = true;
 }
 
-float DiffusionNetwork::processStage (Stage& s, float x, double gain) noexcept
+void DiffusionNetwork::tickModulation() noexcept
 {
+    for (auto& ch : stages)
+        for (auto& s : ch)
+        {
+            s.lfo.advance();
+            s.modStep = (s.lfo.value (0.0, s.lfoCache) - s.modNow) / static_cast<double> (kModDecimation);
+        }
+}
+
+void DiffusionNetwork::advanceBlock (double* compensationOut, int n) noexcept
+{
+    processCount += static_cast<std::uint64_t> (n);
+
+    for (int i = 0; i < n; ++i)
+    {
+        g += gCoeff * (gTarget - g);
+        gains[i] = static_cast<float> (g);
+        compensationOut[i] = 0.0;
+    }
+
+    for (int start = 0; start < n;)
+    {
+        if (samplesToTick <= 0)
+        {
+            samplesToTick = kModDecimation;
+            tickModulation();
+        }
+        const auto end = std::min (n, start + samplesToTick);
+        samplesToTick -= end - start;
+
+        for (std::size_t ch = 0; ch < 2; ++ch)
+            for (std::size_t k = 0; k < static_cast<std::size_t> (kStages); ++k)
+            {
+                auto& s = stages[ch][k];
+                auto delay = s.delay, modNow = s.modNow;
+                for (int i = start; i < end; ++i)
+                {
+                    delay += delayCoeff * (s.target - delay);
+                    modNow += s.modStep;
+                    readDelays[ch][k][i] = std::clamp (delay + s.modDepth * modNow, 1.0, s.maxDelay);
+                    if (ch == 0)
+                        compensationOut[i] += delay;
+                }
+                s.delay = delay;
+                s.modNow = modNow;
+            }
+        start = end;
+    }
+
+    for (int i = 0; i < n; ++i)
+        compensationOut[i] = mix * compensationOut[i];
+    compensation = compensationOut[n - 1];
+}
+
+template <bool FullyRecorded>
+void DiffusionNetwork::processStage (Stage& s, const double* readDelay, float* x, int n) noexcept
+{
+    auto* const data = s.buffer.data();
     const auto size = static_cast<std::uint32_t> (s.buffer.size());
-    s.delay += delayCoeff * (s.target - s.delay);
-    s.modNow += s.modStep;
-    const auto d = std::clamp (s.delay + s.modDepth * s.modNow, 1.0, s.maxDelay);
+    auto write = s.write;
 
-    // Fractional read of the delayed state v[n - d] (linear interpolation).
-    // Exact-size buffers (no power-of-two padding) with branch wraps: less memory.
-    const auto di = static_cast<std::uint32_t> (d);
-    const auto f = static_cast<float> (d - static_cast<double> (di));
-    const auto i0 = s.write >= di ? s.write - di : s.write + size - di;
-    const auto i1 = i0 == 0 ? size - 1u : i0 - 1u;
-    const auto delayed = s.buffer[i0] + f * (s.buffer[i1] - s.buffer[i0]);
+    for (int i = 0; i < n; ++i)
+    {
+        // Fractional read of the delayed state v[n - d] (linear interpolation).
+        const auto d = readDelay[i];
+        const auto di = static_cast<std::uint32_t> (d);
+        const auto f = static_cast<float> (d - static_cast<double> (di));
+        const auto i0 = write >= di ? write - di : write + size - di;
+        const auto i1 = i0 == 0 ? size - 1u : i0 - 1u;
+        auto y0 = data[i0], y1 = data[i1];
+        if constexpr (! FullyRecorded)
+        {
+            const auto available = recorded + static_cast<std::uint32_t> (i);
+            y0 = di < available ? y0 : 0.0f;
+            y1 = di + 1u < available ? y1 : 0.0f;
+        }
+        const auto delayed = y0 + f * (y1 - y0);
 
-    // Schroeder all-pass, single delay element form: v = x + g*v[n-d]; y = -g*v + v[n-d].
-    const auto gf = static_cast<float> (gain);
-    const auto v = x + gf * delayed;
-    if (++s.write == size)
-        s.write = 0;
-    s.buffer[s.write] = v;
-    return delayed - gf * v;
+        // Schroeder all-pass, single delay element form: v = x + g*v[n-d]; y = -g*v + v[n-d].
+        const auto v = x[i] + gains[i] * delayed;
+        if (++write == size)
+            write = 0;
+        data[write] = v;
+        x[i] = delayed - gains[i] * v;
+    }
+    s.write = write;
+}
+
+void DiffusionNetwork::processBlock (float* l, float* r, int n) noexcept
+{
+    float wet[2][kControlInterval];
+    std::copy_n (l, n, wet[0]);
+    std::copy_n (r, n, wet[1]);
+
+    const auto count = static_cast<std::uint32_t> (n);
+    const auto fullyRecorded = recorded >= largestBuffer;
+    for (std::size_t ch = 0; ch < 2; ++ch)
+        for (std::size_t k = 0; k < static_cast<std::size_t> (kStages); ++k)
+        {
+            if (fullyRecorded)
+                processStage<true> (stages[ch][k], readDelays[ch][k], wet[ch], n);
+            else
+                processStage<false> (stages[ch][k], readDelays[ch][k], wet[ch], n);
+        }
+    if (! fullyRecorded)
+        recorded += count;
+
+    const auto m = static_cast<float> (mix);
+    for (int i = 0; i < n; ++i)
+    {
+        l[i] += m * (wet[0][i] - l[i]);
+        r[i] += m * (wet[1][i] - r[i]);
+    }
 }
 
 void DiffusionNetwork::process (float& l, float& r) noexcept
@@ -139,35 +219,11 @@ void DiffusionNetwork::process (float& l, float& r) noexcept
     if (! active)
         return;
 
-    ++processCount;
-    g += gCoeff * (gTarget - g);
-
-    if (--modCountdown <= 0)
-    {
-        modCountdown = kModDecimation;
-        for (auto& ch : stages)
-            for (auto& s : ch)
-            {
-                s.lfo.advance();
-                s.modStep = (s.lfo.value() - s.modNow) / static_cast<double> (kModDecimation);
-            }
-    }
     mix = mixTarget > mix ? std::min (mixTarget, mix + mixStep) : std::max (mixTarget, mix - mixStep);
 
-    auto yl = l, yr = r;
-    for (auto& s : stages[0])
-        yl = processStage (s, yl, g);
-    for (auto& s : stages[1])
-        yr = processStage (s, yr, g);
-
-    const auto m = static_cast<float> (mix);
-    l += m * (yl - l);
-    r += m * (yr - r);
-
-    double sum = 0.0;
-    for (const auto& s : stages[0])
-        sum += s.delay;
-    compensation = mix * sum;
+    double unused = 0.0;
+    advanceBlock (&unused, 1);
+    processBlock (&l, &r, 1);
 
     if (mix <= 0.0 && mixTarget <= 0.0)
     {

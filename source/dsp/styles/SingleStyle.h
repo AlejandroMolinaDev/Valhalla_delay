@@ -9,7 +9,7 @@ namespace oe::dsp
 
 /** Single: one master delay for both channels. Spread adds its time to L and
     subtracts it from R to widen the image. Same modulation on both sides. */
-class SingleStyle final : public IStyle
+class SingleStyle final : public StyleBase<SingleStyle>
 {
 public:
     Style id() const noexcept override { return Style::Single; }
@@ -26,13 +26,13 @@ public:
         out.mainDelay = p.delayL;
     }
 
-    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept override
+    void record (float inL, float inR, const float* prev, float fb, float& recL, float& recR) const noexcept
     {
         recL = inL + fb * prev[0];
         recR = inR + fb * prev[1];
     }
 
-    void wet (const float* taps, float& wetL, float& wetR) const noexcept override
+    void wet (const float* taps, float& wetL, float& wetR) const noexcept
     {
         wetL = taps[0];
         wetR = taps[1];

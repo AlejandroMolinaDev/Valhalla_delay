@@ -51,8 +51,6 @@ public:
 
     juce::AudioProcessorValueTreeState& getState() noexcept { return apvts; }
     PresetManager& getPresetManager() noexcept { return *presetManager; }
-    oe::dsp::EngineParams currentEngineParams() const noexcept { return paramRefs.load (lastBpm.load()); }
-    double getLastBpm() const noexcept { return lastBpm.load(); }
 
     /** Pops the most recent visualiser frame (message thread). Returns false if none is new. */
     bool popVisualizerFrame (oe::ui::VisualizerFrame& out) noexcept;
@@ -62,8 +60,6 @@ public:
 
     // Mix Lock: loading a preset keeps the current Mix (plugin state, not preset).
     std::atomic<bool> mixLock { false };
-
-    const oe::dsp::DelayEngine& getEngine() const noexcept { return engine; }
 
 private:
     void parameterChanged (const juce::String& parameterID, float newValue) override;

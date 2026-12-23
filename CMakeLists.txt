@@ -46,6 +46,10 @@ add_library(OrbitEchoDSP STATIC ${OE_DSP_SOURCES})
 target_include_directories(OrbitEchoDSP PUBLIC source)
 target_compile_features(OrbitEchoDSP PUBLIC cxx_std_20)
 oe_set_strict_warnings(OrbitEchoDSP)
+if(NOT MSVC)
+    # No implicit fused multiply-add: every platform and both processing paths give the same samples.
+    target_compile_options(OrbitEchoDSP PUBLIC -ffp-contract=off)
+endif()
 
 # ---------------------------------------------------------------------------
 # Embedded resources: fonts (OFL) and factory presets
@@ -99,7 +103,6 @@ target_compile_definitions(OrbitEcho PUBLIC
     JUCE_WEB_BROWSER=0
     JUCE_USE_CURL=0
     JUCE_VST3_CAN_REPLACE_VST2=0
-    JUCE_DISPLAY_SPLASH_SCREEN=0
     JUCE_MODAL_LOOPS_PERMITTED=0
     JUCE_SILENCE_XCODE_15_LINKER_WARNING=1
     OE_HAS_BINARY_DATA=${OE_HAS_BINARY_DATA})

@@ -1,7 +1,6 @@
 #include "dsp/core/TapeTransport.h"
 
 #include <algorithm>
-#include <cmath>
 
 #include "dsp/modes/Modulators.h"
 
@@ -36,16 +35,12 @@ void TapeTransport::reset() noexcept
     wowLfo.reset();
     flutterLfo.reset();
     capstan.reset();
-    wowCache = {};
-    flutterCache = {};
     splicePhase = 0.37; // first splice not right at the start
-    spliceGainNow = 1.0f;
-    clickNow = 0.0f;
+    splice = {};
 }
 
 void TapeTransport::setDelayLinked (float wow, float flutter, double mainDelaySamples) noexcept
 {
-    delayLinked = true;
     const auto delaySec = std::max (mainDelaySamples / fs, 0.005);
     wowLfo.setRate (std::clamp (kWowRateFactor / delaySec, 0.1, 4.0), fs);
     flutterLfo.setRate (std::clamp (kFlutterRateFactor / delaySec, 2.0, 25.0), fs);
@@ -59,7 +54,6 @@ void TapeTransport::setDelayLinked (float wow, float flutter, double mainDelaySa
 
 void TapeTransport::setFree (double rateHz, float depth01) noexcept
 {
-    delayLinked = false;
     wowLfo.setRate (rateHz, fs);
     flutterLfo.setRate (std::clamp (rateHz * 9.0, 2.0, 40.0), fs);
     wowDepth = static_cast<double> (depth01) * kMaxModDepthMs * 0.001 * fs;
@@ -72,58 +66,7 @@ void TapeTransport::setSplice (float amount01, double mainDelaySamples) noexcept
     spliceAmount = std::clamp (amount01, 0.0f, 1.0f);
     const auto period = std::clamp (kSpliceLoopFactor * mainDelaySamples / fs, 0.5, 20.0);
     spliceIncrement = 1.0 / (period * fs);
-}
-
-void TapeTransport::advance() noexcept
-{
-    wowLfo.advance();
-    flutterLfo.advance();
-    capstan.advance();
-
-    // Splice envelope: raised-cosine dip of ~18 ms around phase 0 + a short click.
-    splicePhase += spliceIncrement;
-    if (splicePhase >= 1.0)
-    {
-        splicePhase -= 1.0;
-        clickNow = spliceAmount;
-    }
-
-    const auto dipLength = kSpliceDipSeconds * fs * spliceIncrement; // in phase units
-    if (spliceAmount > 0.0f && splicePhase < dipLength)
-    {
-        const auto u = splicePhase / dipLength;
-        const auto dip = 0.5 - 0.5 * std::cos (kTwoPi * u);
-        spliceGainNow = 1.0f - 0.5f * spliceAmount * static_cast<float> (dip);
-    }
-    else
-    {
-        spliceGainNow = 1.0f;
-    }
-    clickNow *= 0.92f; // ~0.3 ms decay at 48 kHz
-}
-
-double TapeTransport::modulation (const TapLayout& t, double tapDelay) const noexcept
-{
-    const auto offset = t.phaseOffset + 4099.37 * static_cast<double> (t.decorrelation);
-    const auto pol = static_cast<double> (t.polarity);
-    auto m = wowDepth * wowLfo.value (offset, wowCache.forOffset (offset))
-           + flutterDepth * flutterLfo.value (offset * 1.7, flutterCache.forOffset (offset * 1.7));
-    if (capstanDepth > 0.0)
-        m += capstanDepth * capstan.value (LfoShape::Sine, t.phaseOffset);
-    return pol * std::min (std::abs (m), 0.45 * tapDelay + 1.0) * (m < 0.0 ? -1.0 : 1.0);
-}
-
-float TapeTransport::applySplice (float x, double envelope, int channel) noexcept
-{
-    if (spliceAmount <= 0.0f)
-        return x;
-    auto y = x * spliceGainNow;
-    if (clickNow > 1.0e-4f)
-    {
-        const auto n = clickRng.nextBipolar();
-        y += (channel == 0 ? n : -n) * clickNow * 0.25f * static_cast<float> (envelope);
-    }
-    return y;
+    dipLength = kSpliceDipSeconds * fs * spliceIncrement;
 }
 
 } // namespace oe::dsp

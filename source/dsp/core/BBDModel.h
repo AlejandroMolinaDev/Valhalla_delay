@@ -41,21 +41,34 @@ public:
 
     void setCurves (SatCurve inputCurve, SatCurve chipCurve) noexcept;
 
-    float record (int channel, float x) noexcept;
-    float playback (int head, float x) noexcept;
+    /** Record side, left and right. */
+    void recordBlock (float* l, float* r, int n) noexcept;
+
+    /** Playback side of one sample of the read heads (numHeads even). */
+    void playback (float* heads, int numHeads) noexcept
+    {
+        for (int h = 0; h < numHeads; h += 2)
+        {
+            const auto pair = static_cast<std::size_t> (h / 2);
+            const auto y = toFloat (reconstruction[pair].process (toDouble (Float2 (heads[h], heads[h + 1]))));
+            const auto out = expander[pair].process (y); // 1:2
+            heads[h] = out.left();
+            heads[h + 1] = out.right();
+        }
+    }
 
     /** DC group delay of anti-alias + reconstruction filters (samples). */
     double groupDelaySamples() const noexcept { return 2.0 * filterGroupDelay; }
 
 private:
     double fs = 48000.0;
-    std::array<ButterworthLowpass, 2> antiAlias;
-    std::array<ButterworthLowpass, kMaxTaps> reconstruction;
-    std::array<Compressor2to1, 2> compressor;
-    std::array<Expander1to2, kMaxTaps> expander;
-    std::array<EnvelopeFollower, 2> gate;
+    StereoButterworth antiAlias;
+    Compressor2to1 compressor;
+    EnvelopeFollower gate;
+    StereoOnePole noiseTilt;
+    std::array<StereoButterworth, kMaxTaps / 2> reconstruction; // one per pair of heads
+    std::array<Expander1to2, kMaxTaps / 2> expander;
     std::array<FastRandom, 2> rng;
-    std::array<OnePole, 2> noiseTilt;
     Lfo clock;
     float noiseAmount = 0.0f;
     SatCurve inCurve = SatCurve::Soft, chipCurve = SatCurve::Bbd;

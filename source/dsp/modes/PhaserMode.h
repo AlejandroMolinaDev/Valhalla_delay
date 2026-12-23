@@ -2,6 +2,7 @@
 
 #include "dsp/core/Phaser.h"
 #include "dsp/core/Saturation.h"
+#include "dsp/modes/BlockReader.h"
 #include "dsp/modes/IModeProcessor.h"
 
 namespace oe::dsp
@@ -37,17 +38,27 @@ public:
         phaser.set (stages, static_cast<double> (ctx.modRateHz), static_cast<double> (ctx.modDepth), static_cast<double> (ctx.res));
     }
 
-    float readTap (const FractionalDelayLine& line, double d, int) noexcept override { return line.readLagrange (d); }
+    static constexpr bool kModulated = false;
+    float readTap (const DelayReader& line, double d, int) noexcept override { return line.readLagrange (d); }
+    void readBlock (ReadBlock& b) noexcept override { runReadBlock (*this, b); }
 
-    void processRecord (float& l, float& r) noexcept override
+    void processRecordBlock (float* l, float* r, int n) noexcept override
     {
-        phaser.process (l, r);
-        l = saturate (SatCurve::Soft, l);
-        r = saturate (SatCurve::Soft, r);
+        auto ph = phaser;
+        for (int i = 0; i < n; ++i)
+        {
+            const auto y = saturate (SatCurve::Soft, ph.process (Float2 (l[i], r[i])));
+            l[i] = y.left();
+            r[i] = y.right();
+        }
+        phaser = ph;
     }
 
     double glideSeconds() const noexcept override { return 0.12; }
     bool isDigital() const noexcept override { return true; }
+
+protected:
+    double maxExcursion (double) const noexcept override { return 0.0; }
 
 private:
     double fs = 48000.0;
