@@ -38,14 +38,14 @@ trap 'exit 130' INT TERM
 
 git -C "$repo_root" worktree add --detach "$tmp/ref" "$ref" >/dev/null
 
-flags=(-O3 -DNDEBUG -std=c++20 -pthread)
+flags=(-O3 -DNDEBUG -std=c++20 -ffp-contract=off -pthread)
 
 # build_lib <source-root> <object-dir>: compiles source/dsp, at most 4 jobs.
 build_lib() {
     local root="$1" obj="$2"
     mkdir -p "$obj"
     (cd "$root" && find source/dsp -name '*.cpp' -print0) \
-        | xargs -0 -P 4 -I{} bash -c 'o="${2//\//_}"; "$CXX" -O3 -DNDEBUG -std=c++20 -pthread -I"$1/source" -c "$1/$2" -o "$3/${o%.cpp}.o"' _ "$root" {} "$obj"
+        | xargs -0 -P 4 -I{} bash -c 'o="${2//\//_}"; "$CXX" -O3 -DNDEBUG -std=c++20 -ffp-contract=off -pthread -I"$1/source" -c "$1/$2" -o "$3/${o%.cpp}.o"' _ "$root" {} "$obj"
 }
 
 # link <source-root> <object-dir> <program.cpp> <output>

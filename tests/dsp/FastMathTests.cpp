@@ -27,8 +27,37 @@ namespace
     bool same (Double2 v, double l, double r) { return same (v.left(), l) && same (v.right(), r); }
     bool same (Float2 v, float l, float r) { return same (v.left(), l) && same (v.right(), r); }
 
-    // Extended precision where the platform has it (x86), so the reference is not the limit.
-    const long double kTwoPiL = 8.0L * std::atan (1.0L);
+    /** Reference sin (2 pi p), p in [0, 1]. The phase is folded onto an eighth
+        of a turn first (exact subtractions): multiplying p itself by 2 pi would
+        round the angle by up to 1e-15 where long double is just double (MSVC, ARM). */
+    long double sinReference (double p)
+    {
+        constexpr double kTwoPi = 6.283185307179586476925;
+        const auto quarter = static_cast<int> (std::floor (4.0 * p + 0.5));
+        const auto angle = static_cast<long double> (kTwoPi) * static_cast<long double> (p - 0.25 * quarter);
+        switch (quarter % 4)
+        {
+            case 0:  return std::sin (angle);
+            case 1:  return std::cos (angle);
+            case 2:  return -std::sin (angle);
+            default: return -std::cos (angle);
+        }
+    }
+
+    /** Reference cos (2 pi p), folded in the same way. */
+    long double cosReference (double p)
+    {
+        constexpr double kTwoPi = 6.283185307179586476925;
+        const auto quarter = static_cast<int> (std::floor (4.0 * p + 0.5));
+        const auto angle = static_cast<long double> (kTwoPi) * static_cast<long double> (p - 0.25 * quarter);
+        switch (quarter % 4)
+        {
+            case 0:  return std::cos (angle);
+            case 1:  return -std::sin (angle);
+            case 2:  return -std::cos (angle);
+            default: return std::sin (angle);
+        }
+    }
 
     /** Phases in [0, 1]: a dense sweep plus the fold points and their neighbours. */
     std::vector<double> phases()
@@ -53,11 +82,10 @@ TEST_CASE ("sinTurns matches sin (2 pi p) and its quarter-turn shift matches cos
     double worstSin = 0.0, worstCos = 0.0;
     for (const double p : phases())
     {
-        const auto angle = kTwoPiL * static_cast<long double> (p);
         const auto s = static_cast<long double> (sinTurns (p));
         const auto c = static_cast<long double> (sinTurns (quarterTurnAhead (p)));
-        worstSin = std::max (worstSin, static_cast<double> (std::abs (s - std::sin (angle))));
-        worstCos = std::max (worstCos, static_cast<double> (std::abs (c - std::cos (angle))));
+        worstSin = std::max (worstSin, static_cast<double> (std::abs (s - sinReference (p))));
+        worstCos = std::max (worstCos, static_cast<double> (std::abs (c - cosReference (p))));
     }
     INFO ("worst sin error " << worstSin << ", worst cos error " << worstCos);
     REQUIRE (worstSin < 1.0e-15);
